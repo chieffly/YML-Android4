@@ -1,7 +1,6 @@
 package com.korenskoy.yandexmusic.data.network
 
-import okio.ByteString.Companion.toByteString
-import java.nio.charset.StandardCharsets
+import com.korenskoy.yandexmusic.data.lyrics.LyricsSign
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -159,11 +158,10 @@ object LosslessSigner {
         val message = "$tsSeconds$numericTrackId$quality$cleanCodecs$transport"
 
         val mac = Mac.getInstance("HmacSHA256")
-        mac.init(SecretKeySpec(key.toByteArray(StandardCharsets.UTF_8), "HmacSHA256"))
-        val digest = mac.doFinal(message.toByteArray(StandardCharsets.UTF_8))
+        mac.init(SecretKeySpec(key.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        val digest = mac.doFinal(message.toByteArray(Charsets.UTF_8))
 
-        // Portable Base64 via Okio (safe on Android API 24+ and desktop JVM)
-        val base64String = digest.toByteString().base64()
+        val base64String = LyricsSign.base64(digest)
 
         // Yandex signature validator requires Base64 without trailing '=' padding
         val sign = base64String.trimEnd('=')

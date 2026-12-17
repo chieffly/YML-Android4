@@ -1,190 +1,70 @@
 import java.util.Properties
-import java.io.FileInputStream
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.ksp)
-    alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.serialization)
-    alias(libs.plugins.hilt)
-    alias(libs.plugins.baselineprofile)
-    alias(libs.plugins.roborazzi)
 }
 
-val localProperties = Properties()
-val localPropertiesFile = rootProject.file("local.properties")
-if (localPropertiesFile.exists()) {
-    localProperties.load(FileInputStream(localPropertiesFile))
+val local = Properties().apply {
+    rootProject.file("local.properties").takeIf { it.isFile }?.inputStream()?.use { load(it) }
 }
-val defaultSalt = "\"XGRlBW9FXlekgbPrRHuSiA\""
-val rawSalt = localProperties.getProperty("YANDEX_SALT")
-    ?: System.getenv("YANDEX_SALT")
-val yandexSalt = if (rawSalt.isNullOrBlank()) {
-    defaultSalt
-} else if (rawSalt.startsWith("\"") && rawSalt.endsWith("\"")) {
-    rawSalt
-} else {
-    "\"$rawSalt\""
-}
+fun setting(key: String) = local.getProperty(key) ?: System.getenv(key)
 
 android {
     namespace = "com.korenskoy.yandexmusic"
-    compileSdk {
-        version = release(37)
-    }
+    compileSdk = 36
 
     defaultConfig {
-        // Personal car build: its own id, so it installs next to the original app
         applicationId = "YandexMusicLite.OzoBro"
-        minSdk = 24
+        minSdk = 18
         targetSdk = 36
-        // CI passes the build number: every build is a newer version for the in-app updater
         val buildNumber = System.getenv("YML_BUILD_NUMBER")?.toIntOrNull() ?: 0
         versionCode = 1000 + buildNumber
         versionName = "2.0.$buildNumber"
-
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        
-        buildConfigField("String", "YANDEX_SALT", yandexSalt)
-
-        ndk {
-            abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64"))
-        }
+        val salt = setting("YANDEX_SALT").orEmpty().trim().removeSurrounding("\"")
+        val saltLiteral = salt.replace("\\", "\\\\").replace("\"", "\\\"")
+        buildConfigField("String", "YANDEX_SALT", "\"$saltLiteral\"")
     }
 
-    val keystorePath = localProperties.getProperty("KEYSTORE_FILE") ?: System.getenv("KEYSTORE_FILE") ?: "release.keystore"
-    val releaseKeystore = rootProject.file(keystorePath)
-    val keystorePassword = localProperties.getProperty("KEYSTORE_PASSWORD") ?: System.getenv("KEYSTORE_PASSWORD") ?: ""
-    val keyAlias = localProperties.getProperty("KEY_ALIAS") ?: System.getenv("KEY_ALIAS") ?: ""
-    val keyPassword = localProperties.getProperty("KEY_PASSWORD") ?: System.getenv("KEY_PASSWORD") ?: ""
-
-    val hasValidSigning = releaseKeystore.exists() &&
-        keystorePassword.isNotEmpty() &&
-        keyAlias.isNotEmpty() &&
-        keyPassword.isNotEmpty()
-
-    signingConfigs {
-        create("release") {
-            if (hasValidSigning) {
-                storeFile = releaseKeystore
-                storePassword = keystorePassword
-                this.keyAlias = keyAlias
-                this.keyPassword = keyPassword
-                enableV1Signing = true
-                enableV2Signing = true
-                enableV3Signing = true
-                enableV4Signing = true
-            }
+    val signingFile = rootProject.file(setting("KEYSTORE_FILE") ?: "release.keystore")
+    val storeSecret = setting("KEYSTORE_PASSWORD")
+    val alias = setting("KEY_ALIAS")
+    val keySecret = setting("KEY_PASSWORD")
+    val hasSigning = signingFile.isFile && listOf(storeSecret, alias, keySecret).none { it.isNullOrBlank() }
+    val apkSigning = if (hasSigning) {
+        signingConfigs.create("personal") {
+            storeFile = signingFile
+            storePassword = storeSecret
+            keyAlias = alias
+            keyPassword = keySecret
+            enableV1Signing = true
+            enableV2Signing = true
         }
+    } else {
+        signingConfigs.getByName("debug")
+    }
+    buildTypes.configureEach {
+        signingConfig = apkSigning
     }
 
-    buildTypes {
-        release {
-            // Personal build: without the personal keystore the optimized APK is signed with the debug key
-            // (installs fine, but a later build signed differently cannot update it in place)
-            signingConfig = if (hasValidSigning) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
-            isMinifyEnabled = true
-            isShrinkResources = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-        }
-        debug {
-            signingConfig = if (hasValidSigning) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
-            }
-        }
-    }
-    androidResources {
-        noCompress.addAll(listOf("tflite", "mp3"))
-    }
+    buildFeatures.buildConfig = true
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_11
-        targetCompatibility = JavaVersion.VERSION_11
-    }
-    buildFeatures {
-        compose = true
-        buildConfig = true
-    }
-    testOptions {
-        // Robolectric screenshot tests render with the app's real resources
-        unitTests.isIncludeAndroidResources = true
+        sourceCompatibility = JavaVersion.VERSION_1_8
+        targetCompatibility = JavaVersion.VERSION_1_8
     }
 }
 
-// Reference screenshots live in git: ./gradlew recordRoborazziDebug to update, verifyRoborazziDebug to compare
-roborazzi {
-    outputDir.set(file("src/test/screenshots"))
-}
-
-// Room schemas are versioned in git, so each future migration can be checked against the previous schema
-ksp {
-    arg("room.schemaLocation", "$projectDir/schemas")
+kotlin {
+    compilerOptions.jvmTarget = JvmTarget.JVM_1_8
 }
 
 dependencies {
-    implementation(platform(libs.androidx.compose.bom))
-    implementation(libs.androidx.activity.compose)
-    implementation(libs.androidx.compose.material3)
-    implementation(libs.androidx.compose.material.icons.core)
-    implementation(libs.androidx.compose.material.icons.extended)
-    
-    // Hilt
-    implementation(libs.hilt.android)
-    ksp(libs.hilt.compiler)
-    implementation(libs.androidx.hilt.navigation.compose)
-    implementation(libs.androidx.hilt.lifecycle.viewmodel.compose)
-
-    // Retrofit & OkHttp
+    // Retrofit 2.7 and OkHttp 3.13 raised their Android minimum to API 21.
     implementation(libs.retrofit)
-    implementation(libs.retrofit.kotlinx.serialization)
-    implementation(libs.okhttp.logging)
-
-    // Media3
-    implementation(libs.media3.exoplayer)
-    implementation(libs.media3.session)
-    implementation(libs.media3.exoplayer.hls)
-
-    // Coroutines & Serialization
-    implementation(libs.kotlinx.coroutines.core)
+    implementation(libs.okhttp)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
-
-    // Security & Navigation & Image Loading
-    implementation(libs.androidx.security.crypto)
-    implementation(libs.androidx.navigation.compose)
-    implementation(libs.coil.compose)
-    implementation(libs.coil.network.okhttp)
-    implementation(libs.androidx.datastore.preferences)
-    implementation(libs.androidx.palette.ktx)
-    // Installs the bundled Baseline Profile on devices without Play Store (sideloaded APK)
-    implementation(libs.androidx.profileinstaller)
-    implementation(libs.androidx.core.splashscreen)
-    implementation(libs.androidx.work.runtime.ktx)
-    implementation(libs.androidx.glance.appwidget)
-    implementation(libs.androidx.room.runtime)
-    implementation(libs.androidx.room.ktx)
-    ksp(libs.androidx.room.compiler)
-    baselineProfile(project(":baselineprofile"))
-    
-    implementation(libs.androidx.compose.ui)
-    implementation(libs.androidx.compose.ui.graphics)
-    implementation(libs.androidx.compose.ui.tooling.preview)
-    implementation(libs.androidx.core.ktx)
-    implementation(libs.androidx.lifecycle.runtime.ktx)
     testImplementation(libs.junit)
-    testImplementation(platform(libs.androidx.compose.bom))
-    testImplementation(libs.androidx.compose.ui.test.junit4)
-    testImplementation(libs.robolectric)
-    testImplementation(libs.roborazzi)
-    testImplementation(libs.roborazzi.compose)
-    testImplementation(libs.roborazzi.junit.rule)
-    testImplementation(libs.androidx.glance.appwidget.testing)
-    androidTestImplementation(platform(libs.androidx.compose.bom))
-    androidTestImplementation(libs.androidx.compose.ui.test.junit4)
-    androidTestImplementation(libs.androidx.espresso.core)
-    androidTestImplementation(libs.androidx.junit)
-    androidTestImplementation(libs.androidx.uiautomator)
-    debugImplementation(libs.androidx.compose.ui.test.manifest)
-    debugImplementation(libs.androidx.compose.ui.tooling)
 }

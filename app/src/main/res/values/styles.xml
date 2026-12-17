@@ -1,0 +1,13 @@
+<resources>
+    <style name="Theme.Yml" parent="android:style/Theme.Holo.NoActionBar">
+        <item name="android:windowBackground">#0C0E13</item>
+        <item name="android:colorBackground">#0C0E13</item>
+        <item name="android:textColorPrimary">#F7F9FD</item>
+        <item name="android:textColorSecondary">#AAB6CA</item>
+        <item name="android:seekBarStyle">@style/Widget.Yml.SeekBar</item>
+    </style>
+    <style name="Widget.Yml.SeekBar" parent="android:style/Widget.Holo.SeekBar">
+        <item name="android:minHeight">4dp</item>
+        <item name="android:maxHeight">4dp</item>
+    </style>
+</resources>

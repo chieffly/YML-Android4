@@ -30,14 +30,20 @@ object EncrawDecryptor {
     }
 
     /**
-     * Initializes an AES-CTR cipher for the given hex key with a 16-byte zero IV.
+     * Initializes an AES-CTR cipher at the given block offset from a 16-byte zero IV.
      */
-    fun createCipher(hexKey: String, mode: Int = Cipher.DECRYPT_MODE): Cipher {
+    fun createCipher(hexKey: String, mode: Int = Cipher.DECRYPT_MODE, startBlock: Long = 0): Cipher {
+        require(startBlock >= 0)
         val keyBytes = hexToBytes(hexKey)
         require(keyBytes.size == 16 || keyBytes.size == 32) {
             "AES key must be 16 or 32 bytes, got ${keyBytes.size}"
         }
         val iv = ByteArray(16)
+        var counter = startBlock
+        for (index in iv.lastIndex downTo 8) {
+            iv[index] = counter.toByte()
+            counter = counter ushr 8
+        }
         val cipher = Cipher.getInstance(CIPHER_ALGORITHM)
         cipher.init(mode, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(iv))
         return cipher

@@ -1,0 +1,257 @@
+package com.korenskoy.yandexmusic.legacy
+
+import android.content.Context
+import android.util.AtomicFile
+import com.korenskoy.yandexmusic.data.dto.TrackDetailsDto
+import com.korenskoy.yandexmusic.data.lyrics.Lyrics
+import com.korenskoy.yandexmusic.data.lyrics.LyricsParser
+import com.korenskoy.yandexmusic.data.network.EncrawDecryptor
+import com.korenskoy.yandexmusic.data.player.PlaylistSource
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.Json
+import okhttp3.Request
+import java.io.File
+import java.io.IOException
+import java.security.MessageDigest
+
+@Serializable
+internal data class LegacyRecording(val track: TrackDetailsDto, val codec: String, val bitrate: Int, val file: String) {
+    val quality: String get() = streamQuality(codec, bitrate)
+}
+
+@Serializable
+internal data class LegacySession(
+    val queue: List<TrackDetailsDto>,
+    val id: String,
+    val position: Int,
+    val source: PlaylistSource,
+    val original: List<TrackDetailsDto> = emptyList()
+)
+
+internal class LegacyLibrary(
+    context: Context,
+    accountId: String,
+    private val transport: LegacyTransport
+) {
+    private val root = File(context.filesDir, "legacy/" + digest(accountId))
+    private val offline = File(root, "downloads")
+    private val wave = File(root, "wave")
+    private val temporary = File(context.cacheDir, "legacy/" + digest(accountId))
+    private val transfers = Group.entries.associateWith { Mutex() }
+    private val metadata = ListSerializer(LegacyRecording.serializer())
+    private val historySerializer = ListSerializer(String.serializer())
+    private val json: Json = transport.json
+
+    enum class Group { PLAYBACK, WAVE, DOWNLOADS }
+
+    fun downloads(): List<LegacyRecording> = records(offline)
+    fun cachedWave(): List<LegacyRecording> = records(wave).sortedBy { media(wave, it).lastModified() }
+    fun cacheBytes(): Long = sequenceOf(wave, temporary).flatMap { it.listFiles().orEmpty().asSequence() }
+        .filter { it.extension != "json" }.sumOf(File::length)
+
+    fun audio(record: LegacyRecording): File? =
+        sequenceOf(offline, wave, temporary).map { media(it, record) }.firstOrNull { it.isFile }
+
+    fun saved(track: TrackDetailsDto): LegacyRecording? =
+        sequenceOf(offline, wave, temporary).firstNotNullOfOrNull { dir -> record(dir, sidecar(dir, track)) }
+
+    fun deleteDownload(track: TrackDetailsDto) = remove(offline, track)
+
+    suspend fun clearCache() = withContext(Dispatchers.IO) {
+        transfers.getValue(Group.WAVE).withLock {
+            wave.listFiles()?.forEach { it.delete() }
+        }
+        transfers.getValue(Group.PLAYBACK).withLock {
+            temporary.listFiles()?.forEach { it.delete() }
+        }
+    }
+
+    suspend fun acquire(
+        track: TrackDetailsDto, group: Group, waveLimit: Long,
+        resolve: suspend () -> LegacyStream
+    ): LegacyRecording = withContext(Dispatchers.IO) {
+        transfers.getValue(group).withLock {
+            val destination = when (group) {
+                Group.PLAYBACK -> temporary
+                Group.WAVE -> wave
+                Group.DOWNLOADS -> offline
+            }
+            val existing = saved(track)
+            if (existing != null && group == Group.PLAYBACK) return@withLock existing
+            record(destination, sidecar(destination, track))?.let { return@withLock it }
+            destination.mkdirs()
+            val recording = if (existing != null) {
+                val previous = audio(existing) ?: throw IOException("Файл трека недоступен")
+                writeAudio(destination, existing) { part -> previous.copyTo(part, overwrite = true) }
+                existing
+            } else {
+                val stream = resolve()
+                val name = digest(track.idString) + "." + stream.codec
+                val downloaded = LegacyRecording(track, stream.codec, stream.bitrate, name)
+                writeAudio(destination, downloaded) { part -> download(stream, part) }
+                downloaded
+            }
+            if (group == Group.WAVE) trim(wave, waveLimit, recording)
+            if (group == Group.PLAYBACK) trim(temporary, 160L * 1024 * 1024, recording)
+            recording
+        }
+    }
+
+    private fun records(dir: File): List<LegacyRecording> = dir.listFiles().orEmpty()
+        .filter { it.extension == "json" }
+        .mapNotNull { file -> record(dir, file) }
+
+    private fun record(dir: File, file: File): LegacyRecording? =
+        read(file) { json.decodeFromString(LegacyRecording.serializer(), it) }
+            ?.takeIf { it.file.matches(Regex("[a-f0-9]{64}\\.[a-z0-9]+")) && media(dir, it).isFile }
+
+    private fun media(dir: File, track: LegacyRecording) = File(dir, track.file)
+    private fun sidecar(dir: File, track: TrackDetailsDto) = File(dir, digest(track.idString) + ".json")
+
+    private fun remove(dir: File, track: TrackDetailsDto) {
+        val record = record(dir, sidecar(dir, track)) ?: return
+        sidecar(dir, track).delete()
+        media(dir, record).delete()
+    }
+
+    private fun trim(dir: File, limit: Long, keep: LegacyRecording) {
+        val stored = records(dir)
+        var size = stored.sumOf { media(dir, it).length() }
+        for (record in stored.sortedBy { media(dir, it).lastModified() }) {
+            if (size <= limit) return
+            if (record.file == keep.file) continue
+            val bytes = media(dir, record).length()
+            remove(dir, record.track)
+            size -= bytes
+        }
+    }
+
+    private suspend fun writeAudio(dir: File, recording: LegacyRecording, receive: suspend (File) -> Unit) {
+        val part = File.createTempFile("audio-", ".part", dir)
+        try {
+            receive(part)
+            if (part.length() == 0L || !part.renameTo(media(dir, recording))) throw IOException("Не удалось сохранить аудио")
+            write(sidecar(dir, recording.track), json.encodeToString(LegacyRecording.serializer(), recording))
+        } finally {
+            part.delete()
+        }
+    }
+
+    private suspend fun download(stream: LegacyStream, part: File) {
+        val job = currentCoroutineContext()
+        var last: IOException? = null
+        for (url in stream.urls) {
+            job.ensureActive()
+            try {
+                val request = Request.Builder().url(transport.httpsUrl(url)).header("Accept-Encoding", "identity").build()
+                transport.files.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) throw IOException("Аудио: HTTP ${response.code()}")
+                    val body = response.body() ?: throw IOException("Пустой аудиопоток")
+                    val input = body.byteStream()
+                    val audio = if (stream.key == null) input else EncrawDecryptor.wrapInputStream(input, stream.key)
+                    audio.use { source ->
+                        part.outputStream().buffered().use { output ->
+                            val buffer = ByteArray(32 * 1024)
+                            var length = 0L
+                            while (true) {
+                                job.ensureActive()
+                                val count = source.read(buffer)
+                                if (count < 0) break
+                                length += count
+                                if (length > MAX_TRACK_BYTES) throw IOException("Аудиофайл слишком большой")
+                                output.write(buffer, 0, count)
+                            }
+                            if (body.contentLength() >= 0 && length != body.contentLength()) {
+                                throw IOException("Аудиофайл загружен не полностью")
+                            }
+                        }
+                    }
+                }
+                return
+            } catch (e: IOException) {
+                last = e
+            }
+        }
+        throw last ?: IOException("У аудио нет адреса загрузки")
+    }
+
+    private fun lyricsFile(track: TrackDetailsDto) = File(File(root, "lyrics"), digest(track.idString) + ".txt")
+
+    suspend fun readLyrics(track: TrackDetailsDto): Lyrics? = withContext(Dispatchers.IO) {
+        read(lyricsFile(track)) { text ->
+            val body = text.substringAfter('\n', "")
+            if (text.startsWith("lrc\n")) Lyrics.Synced(LyricsParser.parseLrc(body)) else Lyrics.Plain(body)
+        }
+    }
+
+    suspend fun saveLyrics(track: TrackDetailsDto, text: String, synced: Boolean) = withContext(Dispatchers.IO) {
+        runCatching { write(lyricsFile(track), (if (synced) "lrc\n" else "plain\n") + text) }
+        Unit
+    }
+
+    @Synchronized
+    fun session(): LegacySession? = read(File(root, "session.json")) {
+        json.decodeFromString(LegacySession.serializer(), it)
+    }
+
+    @Synchronized
+    fun saveSession(session: LegacySession) = write(
+        File(root, "session.json"), json.encodeToString(LegacySession.serializer(), session)
+    )
+
+    fun history(): List<String> = read(File(root, "history.json")) { json.decodeFromString(historySerializer, it) }.orEmpty()
+
+    fun rememberSearch(query: String) = write(
+        File(root, "history.json"),
+        json.encodeToString(historySerializer, (listOf(query) + history().filterNot { it.equals(query, true) }).take(20))
+    )
+
+    suspend fun <T> refresh(name: String, serializer: KSerializer<T>, fetch: suspend () -> T): T {
+        val file = File(root, "catalog/" + digest(name) + ".json")
+        val fresh = try {
+            fetch()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            return withContext(Dispatchers.IO) {
+                read(file) { json.decodeFromString(serializer, it) } ?: throw error
+            }
+        }
+        withContext(Dispatchers.IO) { runCatching { write(file, json.encodeToString(serializer, fresh)) } }
+        return fresh
+    }
+
+    private inline fun <T> read(file: File, parse: (String) -> T): T? = runCatching {
+        parse(AtomicFile(file).readFully().toString(Charsets.UTF_8))
+    }.getOrNull()
+
+    @Synchronized
+    private fun write(file: File, text: String) {
+        file.parentFile?.mkdirs()
+        val target = AtomicFile(file)
+        val output = target.startWrite()
+        try {
+            output.write(text.toByteArray(Charsets.UTF_8))
+            target.finishWrite(output)
+        } catch (failure: Exception) {
+            target.failWrite(output)
+            throw failure
+        }
+    }
+
+    private companion object {
+        const val MAX_TRACK_BYTES = 192L * 1024 * 1024
+        fun digest(value: String): String = MessageDigest.getInstance("SHA-256")
+            .digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
+    }
+}

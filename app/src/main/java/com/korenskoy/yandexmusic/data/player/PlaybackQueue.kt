@@ -47,7 +47,7 @@ object PlaybackQueue {
     fun <T> nextMatching(queue: List<T>, currentIndex: Int, accept: (T) -> Boolean): Int? {
         if (queue.isEmpty()) return null
         for (step in 1..queue.size) {
-            val index = Math.floorMod(currentIndex + step, queue.size)
+            val index = (currentIndex + step).mod(queue.size)
             if (index == currentIndex) return null
             if (accept(queue[index])) return index
         }
