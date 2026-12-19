@@ -4,12 +4,14 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PorterDuff
+import android.graphics.Rect
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.os.Build
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
 import com.korenskoy.yandexmusic.R
@@ -58,6 +60,53 @@ internal enum class HiFiGlyph(val resource: Int) {
 @Suppress("DEPRECATION")
 internal fun Context.hifiIcon(glyph: HiFiGlyph, color: Int = HiFi.Primary): Drawable =
     resources.getDrawable(glyph.resource).mutate().apply { setColorFilter(color, PorterDuff.Mode.SRC_IN) }
+
+internal class HiFiWrapLayout(context: Context, private val gap: Int) : ViewGroup(context) {
+    private val childBounds = mutableMapOf<View, Rect>()
+
+    override fun generateDefaultLayoutParams() = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        childBounds.clear()
+        val availableWidth = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) {
+            Int.MAX_VALUE
+        } else {
+            (MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight).coerceAtLeast(0)
+        }
+        var rowWidth = 0
+        var rowHeight = 0
+        var widestRow = 0
+        var rowTop = paddingTop
+        for (index in 0 until childCount) {
+            val child = getChildAt(index)
+            if (child.visibility == GONE) continue
+            measureChild(child, widthMeasureSpec, heightMeasureSpec)
+            if (rowWidth > 0 && rowWidth + gap + child.measuredWidth > availableWidth) {
+                rowTop += rowHeight + gap
+                rowWidth = 0
+                rowHeight = 0
+            }
+
+            val start = if (rowWidth == 0) 0 else rowWidth + gap
+            rowWidth = start + child.measuredWidth
+            rowHeight = maxOf(rowHeight, child.measuredHeight)
+            widestRow = maxOf(widestRow, rowWidth)
+            childBounds[child] = Rect(
+                paddingLeft + start, rowTop, paddingLeft + rowWidth, rowTop + child.measuredHeight
+            )
+        }
+        setMeasuredDimension(
+            resolveSize(widestRow + paddingLeft + paddingRight, widthMeasureSpec),
+            resolveSize(rowTop + rowHeight + paddingBottom, heightMeasureSpec)
+        )
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        for ((child, bounds) in childBounds) {
+            child.layout(bounds.left, bounds.top, bounds.right, bounds.bottom)
+        }
+    }
+}
 
 internal class HiFiArtwork(context: Context, radius: Float, glyph: HiFiGlyph = HiFiGlyph.NOTE) : FrameLayout(context) {
     private val picture = ImageView(context).apply { scaleType = ImageView.ScaleType.CENTER_CROP }

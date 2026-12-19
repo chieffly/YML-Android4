@@ -1517,17 +1517,27 @@ internal class LegacyActivity : Activity() {
         }
         frame(null, Section.WAVE, headerAction = listen)
         val selectDiversity = waveChoices(
-            "Характер", listOf("Любимое", "Незнакомое", "Популярное", "Любой"),
-            saved.diversity.ordinal, 2
-        ) { diversity = WaveDiversity.entries[it] }
+            "Характер", saved.diversity,
+            WaveDiversity.ANY to "Любой",
+            WaveDiversity.FAVORITE to "Любимое",
+            WaveDiversity.DISCOVER to "Незнакомое",
+            WaveDiversity.POPULAR to "Популярное",
+        ) { diversity = it }
         val selectMood = waveChoices(
-            "Настроение", listOf("Бодрое", "Весёлое", "Спокойное", "Грустное", "Любое"),
-            saved.mood.ordinal, 3
-        ) { mood = WaveMood.entries[it] }
+            "Настроение", saved.mood,
+            WaveMood.ANY to "Любое",
+            WaveMood.ACTIVE to "Бодрое",
+            WaveMood.FUN to "Весёлое",
+            WaveMood.CALM to "Спокойное",
+            WaveMood.SAD to "Грустное",
+        ) { mood = it }
         val selectLanguage = waveChoices(
-            "Язык", listOf("Русский", "Иностранный", "Без слов", "Любой"),
-            saved.language.ordinal, 2
-        ) { language = WaveLanguage.entries[it] }
+            "Язык", saved.language,
+            WaveLanguage.ANY to "Любой",
+            WaveLanguage.RUSSIAN to "Русский",
+            WaveLanguage.FOREIGN to "Иностранный",
+            WaveLanguage.NO_WORDS to "Без слов",
+        ) { language = it }
         val previousStart = waveStart
         load {
             previousStart?.join()
@@ -1536,52 +1546,44 @@ internal class LegacyActivity : Activity() {
                 message("Не удалось загрузить сохранённые настройки")
             } else {
                 saved = remote
-                if (diversity == null) selectDiversity(saved.diversity.ordinal)
-                if (mood == null) selectMood(saved.mood.ordinal)
-                if (language == null) selectLanguage(saved.language.ordinal)
+                if (diversity == null) selectDiversity(saved.diversity)
+                if (mood == null) selectMood(saved.mood)
+                if (language == null) selectLanguage(saved.language)
             }
         }
     }
 
-    private fun waveChoices(
-        title: String, values: List<String>, selected: Int, columns: Int, choose: (Int) -> Unit
-    ): (Int) -> Unit {
-        val group = settingsGroup(title)
-        val buttons = mutableListOf<Button>()
+    private fun <T> waveChoices(
+        title: String, selected: T, vararg values: Pair<T, String>, choose: (T) -> Unit
+    ): (T) -> Unit {
+        body.addView(sectionTitle(title))
+        val group = HiFiWrapLayout(this, gap = dp(6))
+        body.addView(group, margins(bottom = 4))
+        val buttons = mutableMapOf<T, Button>()
         var current = selected
-        fun style(index: Int, selected: Boolean) {
-            buttons[index].apply {
-                isSelected = selected
-                setTextColor(if (selected) HiFi.Accent else HiFi.Primary)
-                background = HiFi.control(if (selected) HiFi.Selected else HiFi.Ground, dp(12).toFloat())
-            }
+        fun style(button: Button, selected: Boolean) {
+            button.isSelected = selected
+            button.setTextColor(if (selected) HiFi.Accent else HiFi.Primary)
+            button.background = HiFi.control(if (selected) HiFi.Selected else HiFi.Surface, dp(12).toFloat())
         }
 
-        fun select(index: Int) {
-            style(current, false)
-            current = index
-            style(current, true)
+        fun select(value: T) {
+            style(buttons.getValue(current), false)
+            current = value
+            style(buttons.getValue(current), true)
         }
-        values.chunked(columns).forEachIndexed { rowIndex, labels ->
-            val row = horizontal().apply { isBaselineAligned = false }
-            labels.forEachIndexed { column, label ->
-                val index = rowIndex * columns + column
-                val choice = button(label) {
-                    select(index)
-                    choose(index)
-                }.apply {
-                    textSize = 13 * scale()
-                    minHeight = dp(37)
-                    minimumHeight = dp(37)
-                    setPadding(dp(4), dp(5), dp(4), dp(5))
-                }
-                buttons.add(choice)
-                style(index, index == selected)
-                row.addView(choice, LinearLayout.LayoutParams(0, -2, 1f).apply {
-                    setMargins(dp(2), dp(3), dp(2), dp(3))
-                })
+        for ((value, label) in values) {
+            val choice = button(label) {
+                select(value)
+                choose(value)
+            }.apply {
+                textSize = 13 * scale()
+                minHeight = dp(48)
+                minimumHeight = dp(48)
             }
-            group.addView(row)
+            buttons[value] = choice
+            style(choice, value == selected)
+            group.addView(choice)
         }
         return ::select
     }
