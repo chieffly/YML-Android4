@@ -18,11 +18,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.PI
@@ -93,6 +95,7 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
     private var announcedFallback: WaveFallback? = null
     private var waveAnchor: String? = null
     private var lastSave = 0L
+    private var failedTrack: FailedTrack? = null
 
     val canShuffle get() = PlaybackQueue.shuffleApplies(source) && waveFallback == null
     val shuffleEnabled get() = app.settings.getBoolean("shuffle", false)
@@ -103,19 +106,30 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
 
     private data class WaveCandidate(val slot: Slot, val queue: List<TrackDetailsDto>, val fallback: WaveFallback? = null)
 
+    private enum class LoadMode(val fromFile: Boolean = false, val mp3Only: Boolean = false) {
+        DEFAULT, FILE(fromFile = true), MP3(mp3Only = true), MP3_FILE(fromFile = true, mp3Only = true)
+    }
+
+    private data class FailedTrack(val resume: Int, val mode: LoadMode)
+
     private class Slot(
         val track: TrackDetailsDto,
         val player: MediaPlayer,
+        val codec: String,
         val quality: String,
         val index: Int,
+        val resume: Int,
+        val mode: LoadMode,
         val relay: LegacyAudioRelay?,
         val waveRecording: WaveRecording?
     ) {
         val prepared = CompletableDeferred<Boolean>()
         var ready = false
-        var buffering = false
+        var bufferingSince: Long? = null
         var fadeGain = 1f
         var hasPlayed = false
+            private set
+        var closed = false
             private set
 
         fun start() {
@@ -124,10 +138,15 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
         }
 
         fun close() {
+            if (closed) return
+            closed = true
             ready = false
             prepared.complete(false)
-            player.release()
-            relay?.close()
+            try {
+                player.release()
+            } finally {
+                relay?.close()
+            }
         }
     }
 
@@ -213,13 +232,32 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
         val request = generation
         LegacyPlaybackService.send(app, LegacyPlaybackService.REFRESH)
         mutableState.value = LegacyPlaybackState(loading = true, source = PlaylistSource.VIBE)
+        prepareWaveReserve()
+        val reserve = reserveLoad
         loading = scope.launch {
-            val online = attempt { app.catalog(account).wave() }.orEmpty()
+            val online = async { attempt { app.catalog(account).wave() }.orEmpty() }
+            val localReady = async {
+                // Prefer the online queue briefly when a playable local track is available.
+                delay(WAVE_START_GRACE_MS)
+                reserve?.join()
+                waveReserve?.slot?.ready == true
+            }
+            val tracks = select<List<TrackDetailsDto>> {
+                online.onAwait { it }
+                localReady.onAwait { ready ->
+                    if (ready) {
+                        online.cancel()
+                        emptyList()
+                    } else online.await()
+                }
+            }
+            localReady.cancel()
             if (request != generation) return@launch
-            if (online.isNotEmpty()) {
-                play(account, online, 0, PlaylistSource.VIBE)
+            if (tracks.isNotEmpty()) {
+                original = tracks
+                queue = tracks
+                launchTrack(0, keepPlayIntent = true)
             } else {
-                prepareWaveReserve()
                 waitingForWave = true
                 continueWave()
             }
@@ -265,6 +303,7 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
         }
         val slot = current?.takeIf { it.ready } ?: return
         resetPreload()
+        if (slot.bufferingSince != null) slot.bufferingSince = SystemClock.elapsedRealtime()
         slot.player.seekTo(position.coerceIn(0, duration(slot)))
         publish()
         prepareNext()
@@ -279,21 +318,34 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
     fun next() = advance(completed = false)
 
     fun pause() {
+        resumeAfterFocus = false
+        pausePlayback()
+    }
+
+    private fun pausePlayback() {
         startWhenReady = false
-        current?.takeIf { it.ready }?.let { if (playing(it)) it.player.pause() }
+        current?.takeIf { it.ready }?.let {
+            if (playing(it)) {
+                it.player.pause()
+                it.bufferingSince = null
+            }
+        }
         crossfade?.slot?.let { if (playing(it)) it.player.pause() }
         remember()
         publish()
     }
 
     fun toggle() {
-        if (waitingForWave) {
+        val active = current
+        if (waitingForWave || active == null && mutableState.value.loading) {
             startWhenReady = !startWhenReady
             return
         }
-        val active = current
         if (active == null) {
-            if (mutableState.value.loading) return
+            failedTrack?.let {
+                launchTrack(index, it.resume, mode = it.mode)
+                return
+            }
             if (!restored) {
                 val selected = runCatching { app.accounts.active() }.getOrNull() ?: return
                 val snapshot = app.library(selected).session() ?: return
@@ -303,13 +355,8 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
         } else if (active.ready) {
             if (playing(active)) pause() else if (focus()) {
                 startWhenReady = true
-                if (isWave()) {
-                    if (!attemptStart(active)) return
-                    crossfade?.slot?.takeIf { it.ready }?.let(::attemptStart)
-                } else {
-                    active.start()
-                    crossfade?.slot?.takeIf { it.ready }?.start()
-                }
+                if (!attemptStart(active)) return
+                crossfade?.slot?.takeIf { it.ready }?.let(::attemptStart)
                 announceWaveFallback()
                 remember()
                 LegacyPlaybackService.send(app, LegacyPlaybackService.REFRESH)
@@ -319,11 +366,14 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
     }
 
     fun resume() {
-        if (current?.let(::playing) != true) toggle()
+        if (waitingForWave || mutableState.value.loading) startWhenReady = true
+        else if (current?.let(::playing) != true) toggle()
     }
 
     fun stop() {
         remember()
+        resumeAfterFocus = false
+        failedTrack = null
         generation++
         loading?.cancel()
         resetPreload()
@@ -345,7 +395,10 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
         mutableState.value = LegacyPlaybackState()
     }
 
-    private fun launchTrack(position: Int, resume: Int = 0, skipped: Int = 0, fromFile: Boolean = false) {
+    private fun launchTrack(
+        position: Int, resume: Int = 0, skipped: Int = 0,
+        mode: LoadMode = LoadMode.DEFAULT, keepPlayIntent: Boolean = false
+    ) {
         val selected = account ?: return
         val track = queue.getOrNull(position) ?: return
         generation++
@@ -356,83 +409,106 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
         current = null
         index = position
         restored = false
-        if (!fromFile) startWhenReady = true
-        mutableState.value = LegacyPlaybackState(track, loading = true, source = source)
+        failedTrack = null
+        if (!keepPlayIntent) startWhenReady = true
+        mutableState.value = LegacyPlaybackState(track, position = resume, loading = true, source = source)
         LegacyPlaybackService.send(app, LegacyPlaybackService.REFRESH)
         if (isWave()) prepareWaveReserve()
         loading = scope.launch {
+            var attemptedFlac = false
+            var attemptedLocal: WaveRecording? = null
             try {
                 val library = app.library(selected)
+                val codec = "mp3".takeIf { mode.mp3Only }
                 val fallback = waveFallback
                 if (fallback != null) {
-                    val local = withContext(Dispatchers.IO) { library.waveRecording(track, fallback) }
+                    val local = withContext(Dispatchers.IO) { library.waveRecording(track, fallback, codec) }
                     if (request != generation) return@launch
                     if (local == null || local in failedWaveFiles) {
                         advanceWave()
                     } else {
-                        current = openFile(local.record, selected, position, request, resume, start = true, local = local)
+                        attemptedLocal = local
+                        attemptedFlac = local.record.codec == "flac"
+                        current = openFile(local.record, selected, index, request, resume, start = true, local = local, mode = mode)
                     }
                     return@launch
                 }
                 val catalog = app.catalog(selected)
-                if (!fromFile && app.settings.getBoolean("skip_ai", false) && catalog.ai(track)) {
+                if (mode == LoadMode.DEFAULT && app.settings.getBoolean("skip_ai", false) && catalog.ai(track)) {
                     if (request != generation) return@launch
                     if (skipped + 1 < queue.size) {
-                        launchTrack((position + 1) % queue.size, skipped = skipped + 1)
+                        launchTrack((index + 1) % queue.size, skipped = skipped + 1, keepPlayIntent = true)
                     } else {
                         mutableState.value = mutableState.value.copy(loading = false, problem = "В очереди нет треков без отметки об ИИ")
                     }
                     return@launch
                 }
-                val cached = withContext(Dispatchers.IO) { library.saved(track) }
-                if (fromFile || cached != null) {
-                    val record = cached ?: acquire(selected, track, forWave = false)
+                val cached = withContext(Dispatchers.IO) { library.saved(track, codec) }
+                if (mode.fromFile || cached != null) {
+                    val record = cached ?: acquire(selected, track, forWave = false, mp3Only = mode.mp3Only)
+                    attemptedFlac = record.codec == "flac"
                     val local = if (isWave()) withContext(Dispatchers.IO) {
-                        library.waveRecording(track)?.takeIf { it.record == record }
+                        library.waveRecording(track, codec = codec)?.takeIf { it.record == record }
                     } else null
                     if (request == generation) {
-                        current = openFile(record, selected, position, request, resume, start = true, local = local)
+                        attemptedLocal = local
+                        current = openFile(record, selected, index, request, resume, start = true, local = local, mode = mode)
                     }
                 } else {
-                    val stream = catalog.stream(track, app.settings.getBoolean("lossless", false))
+                    val stream = catalog.stream(track, app.settings.getBoolean("lossless", false), mp3Only = mode.mp3Only)
+                    attemptedFlac = stream.codec == "flac"
                     if (request == generation) {
                         val relay = LegacyAudioRelay(app.transport, stream)
-                        current = open(track, relay.url, stream.quality, position, request, resume, start = true, relay = relay)
+                        current = open(track, relay.url, stream.codec, stream.quality, index, request, resume,
+                            start = true, relay = relay, mode = mode)
                     }
                 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (e: Exception) {
                 if (request == generation) {
-                    if (isWave()) advanceWave()
-                    else mutableState.value = mutableState.value.copy(loading = false, problem = e.message ?: "Не удалось открыть трек")
+                    attemptedLocal?.let { failedWaveFiles.add(it) }
+                    when {
+                        attemptedFlac -> launchTrack(index, resume, mode = LoadMode.MP3, keepPlayIntent = true)
+                        isWave() -> advanceWave()
+                        else -> failTrack(e.message ?: "Не удалось открыть трек", resume, mode)
+                    }
                 }
             }
         }
     }
 
-    private suspend fun acquire(account: LegacyAccount, track: TrackDetailsDto, forWave: Boolean): LegacyRecording {
+    private suspend fun acquire(
+        account: LegacyAccount, track: TrackDetailsDto, forWave: Boolean, mp3Only: Boolean = false
+    ): LegacyRecording {
         val group = if (forWave) LegacyLibrary.Group.WAVE else LegacyLibrary.Group.PLAYBACK
-        return app.library(account).acquire(track, group, app.waveLimit()) {
-            app.catalog(account).stream(track, app.settings.getBoolean("lossless", false))
+        return app.library(account).acquire(track, group, app.waveLimit(), "mp3".takeIf { mp3Only }) {
+            app.catalog(account).stream(track, app.settings.getBoolean("lossless", false), mp3Only = mp3Only)
         }
     }
 
     private fun openFile(
         record: LegacyRecording, selected: LegacyAccount, position: Int, request: Int, resume: Int = 0,
-        start: Boolean, local: WaveRecording? = null
+        start: Boolean, local: WaveRecording? = null, mode: LoadMode = LoadMode.DEFAULT
     ): Slot {
         val library = app.library(selected)
         val file = (if (local == null) library.audio(record) else library.audio(local)) ?: error("Аудиофайл недоступен")
-        return open(record.track, file.absolutePath, record.quality, position, request, resume, start, local = local)
+        return open(record.track, file.absolutePath, record.codec, record.quality, position, request, resume,
+            start, local = local, mode = mode)
     }
 
     private fun open(
-        track: TrackDetailsDto, location: String, quality: String, position: Int, request: Int,
-        resume: Int, start: Boolean, relay: LegacyAudioRelay? = null, local: WaveRecording? = null
+        track: TrackDetailsDto, location: String, codec: String, quality: String, position: Int, request: Int,
+        resume: Int, start: Boolean, relay: LegacyAudioRelay? = null, local: WaveRecording? = null,
+        mode: LoadMode = LoadMode.DEFAULT
     ): Slot {
-        val media = MediaPlayer()
-        val slot = Slot(track, media, quality, position, relay, local)
+        val media = try {
+            MediaPlayer()
+        } catch (failure: Exception) {
+            relay?.close()
+            throw failure
+        }
+        val slot = Slot(track, media, codec, quality, position, resume, mode, relay, local)
         try {
             media.setAudioStreamType(AudioManager.STREAM_MUSIC)
             val own = media.audioSessionId
@@ -441,18 +517,19 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
             media.setWakeMode(app, PowerManager.PARTIAL_WAKE_LOCK)
             media.setDataSource(location)
             media.setOnPreparedListener {
-                if (request != generation) return@setOnPreparedListener
-                applyVolume(slot)
+                if (request != generation || slot.closed) return@setOnPreparedListener
                 slot.ready = true
-                slot.prepared.complete(true)
                 val resumePosition = resume.coerceIn(0, duration(slot))
-                if (resumePosition > 0) media.seekTo(resumePosition)
+                try {
+                    applyVolume(slot)
+                    if (resumePosition > 0) media.seekTo(resumePosition)
+                } catch (_: IllegalStateException) {
+                    slotFailed(slot)
+                    return@setOnPreparedListener
+                }
+                slot.prepared.complete(true)
                 if (start) {
-                    if (startWhenReady && focus()) {
-                        if (isWave()) {
-                            if (!attemptStart(slot)) return@setOnPreparedListener
-                        } else slot.start()
-                    }
+                    if (startWhenReady && focus() && !attemptStart(slot)) return@setOnPreparedListener
                     started(slot, resumePosition)
                 }
             }
@@ -461,26 +538,15 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
             }
             if (relay != null) media.setOnInfoListener { _, what, _ ->
                 when (what) {
-                    MediaPlayer.MEDIA_INFO_BUFFERING_START -> slot.buffering = true
-                    MediaPlayer.MEDIA_INFO_BUFFERING_END -> slot.buffering = false
+                    MediaPlayer.MEDIA_INFO_BUFFERING_START -> if (slot.bufferingSince == null) {
+                        slot.bufferingSince = SystemClock.elapsedRealtime()
+                    }
+                    MediaPlayer.MEDIA_INFO_BUFFERING_END -> slot.bufferingSince = null
                 }
                 false
             }
             media.setOnErrorListener { _, _, _ ->
-                val wasReady = slot.ready
-                slot.ready = false
-                slot.prepared.complete(false)
-                if (request == generation) {
-                    if (isWave()) waveSlotFailed(slot)
-                    else if (current === slot) {
-                        if (relay != null && !wasReady) launchTrack(position, resume, fromFile = true)
-                        else mutableState.value = mutableState.value.copy(loading = false, playing = false, problem = "Системный декодер не воспроизвёл этот файл")
-                    } else if (next === slot) {
-                        next = null
-                        slot.close()
-                        clearFade()
-                    }
-                }
+                if (request == generation && !slot.closed) slotFailed(slot)
                 true
             }
             media.prepareAsync()
@@ -489,6 +555,38 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
             throw failure
         }
         return slot
+    }
+
+    private fun slotFailed(slot: Slot) {
+        val wasReady = slot.ready
+        slot.ready = false
+        slot.prepared.complete(false)
+        val resume = if (slot.hasPlayed) mutableState.value.position else slot.resume
+        when {
+            slot === current && slot.codec == "flac" -> {
+                slot.waveRecording?.let { failedWaveFiles.add(it) }
+                launchTrack(index, resume, mode = LoadMode.MP3, keepPlayIntent = true)
+            }
+            isWave() -> waveSlotFailed(slot)
+            slot === current && slot.relay != null && !wasReady -> {
+                val mode = if (slot.mode.mp3Only) LoadMode.MP3_FILE else LoadMode.FILE
+                launchTrack(index, resume, mode = mode, keepPlayIntent = true)
+            }
+            slot === current -> failTrack("Системный декодер не воспроизвёл этот файл", resume, slot.mode)
+            slot === next -> {
+                next = null
+                slot.close()
+                clearFade()
+            }
+        }
+    }
+
+    private fun failTrack(message: String, resume: Int, mode: LoadMode) {
+        current?.close()
+        current = null
+        resetPreload()
+        failedTrack = FailedTrack(resume, mode)
+        mutableState.value = mutableState.value.copy(position = resume, loading = false, playing = false, problem = message)
     }
 
     private fun started(slot: Slot, resumePosition: Int = 0) {
@@ -547,17 +645,30 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
             for (position in first until tracks.size) {
                 val track = tracks[position]
                 if (app.settings.getBoolean("skip_ai", false) && catalog.ai(track)) continue
-                val record = attempt { acquire(selected, track, keepInCache) } ?: continue
-                val local = if (keepInCache) WaveRecording(record, LegacyLibrary.Group.WAVE) else withContext(Dispatchers.IO) {
-                    app.library(selected).waveRecording(track)?.takeIf { it.record == record }
-                }
-                if (local in failedWaveFiles) continue
-                val slot = prepareWaveFile(record, selected, position, request, local) ?: continue
+                val slot = prepareWaveTrack(track, selected, position, request, keepInCache) ?: continue
                 waveNext = WaveCandidate(slot, tracks)
                 if (continueQueue && !waitingForWave) cacheUpcomingWave()
                 break
             }
         }.also(::refreshWaveWhenDone)
+    }
+
+    private suspend fun prepareWaveTrack(
+        track: TrackDetailsDto, selected: LegacyAccount, position: Int, request: Int, keepInCache: Boolean
+    ): Slot? {
+        suspend fun prepare(record: LegacyRecording, mode: LoadMode): Slot? {
+            val local = if (keepInCache) WaveRecording(record, LegacyLibrary.Group.WAVE) else withContext(Dispatchers.IO) {
+                app.library(selected).waveRecording(track, codec = record.codec)?.takeIf { it.record == record }
+            }
+            if (local in failedWaveFiles) return null
+            return prepareWaveFile(record, selected, position, request, local, mode)
+        }
+
+        val record = attempt { acquire(selected, track, keepInCache) } ?: return null
+        val slot = prepare(record, LoadMode.DEFAULT)
+        if (slot != null || record.codec != "flac") return slot
+        val mp3 = attempt { acquire(selected, track, keepInCache, mp3Only = true) } ?: return null
+        return prepare(mp3, LoadMode.MP3)
     }
 
     private fun prepareWaveReserve() {
@@ -568,7 +679,7 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
         val followingId = queue.getOrNull(index + 1)?.idString.takeIf { source == PlaylistSource.VIBE }
         val fallback = waveFallback
         reserveLoad = scope.launch {
-            val groups = withContext(Dispatchers.IO) { app.library(selected).localWaveRecordings() }
+            val groups = attempt { withContext(Dispatchers.IO) { app.library(selected).localWaveRecordings() } } ?: return@launch
             val tracksByGroup = groups.mapValues { (_, records) -> records.map { it.record.track }.distinctBy { it.idString } }
             val downloads = groups.getValue(WaveFallback.DOWNLOADS)
                 .filterNot { it in failedWaveFiles }
@@ -588,9 +699,10 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
     }
 
     private suspend fun prepareWaveFile(
-        record: LegacyRecording, selected: LegacyAccount, position: Int, request: Int, local: WaveRecording?
+        record: LegacyRecording, selected: LegacyAccount, position: Int, request: Int, local: WaveRecording?,
+        mode: LoadMode = LoadMode.DEFAULT
     ): Slot? {
-        val slot = attempt { openFile(record, selected, position, request, start = false, local = local) }
+        val slot = attempt { openFile(record, selected, position, request, start = false, local = local, mode = mode) }
         if (slot != null) {
             var prepared = false
             try {
@@ -657,7 +769,7 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
 
     private fun attemptStart(slot: Slot): Boolean {
         if (runCatching { slot.start() }.isSuccess) return true
-        waveSlotFailed(slot)
+        slotFailed(slot)
         return false
     }
 
@@ -720,12 +832,8 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
             val elapsed = position(previous)
             scope.launch { app.catalog(selected).feedback(if (completed) "trackFinished" else "skip", previous.track, elapsed) }
         }
-        if (isWave()) {
-            if (!completed) startWhenReady = true
-            advanceWave()
-        } else {
-            advanceInQueue()
-        }
+        if (!completed) startWhenReady = true
+        if (isWave()) advanceWave() else advanceInQueue()
     }
 
     private fun advanceInQueue() {
@@ -737,26 +845,28 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
             crossfade = null
             index = ready.index
             applyVolume(ready, 1f)
-            if (!playing(ready) && focus()) ready.start()
+            if (!playing(ready) && startWhenReady && focus() && !attemptStart(ready)) return
             started(ready)
             return
         }
         val following = index + 1
         if (following in queue.indices) {
-            launchTrack(following)
+            launchTrack(following, keepPlayIntent = true)
         } else if (queue.isNotEmpty()) {
-            launchTrack(0)
+            launchTrack(0, keepPlayIntent = true)
         }
     }
 
     private fun tick() {
         val slot = current?.takeIf { it.ready } ?: return
         val now = SystemClock.elapsedRealtime()
-        if (source == PlaylistSource.VIBE && slot.buffering && startWhenReady &&
-            position(slot) > 0 && waveReserve?.slot?.ready == true) {
+        val bufferingSince = slot.bufferingSince
+        if (source == PlaylistSource.VIBE && bufferingSince != null && now - bufferingSince >= WAVE_BUFFER_GRACE_MS &&
+            startWhenReady && slot.hasPlayed && readyWaveCandidate() != null) {
             advanceWave(preferReserve = true)
             return
         }
+        if (bufferingSince != null) return
         if (!playing(slot)) return
         val fadeMs = app.settings.getInt("crossfade", 0) * 1000
         val upcoming = crossfade?.slot ?: next?.takeIf { it.ready } ?: readyWaveCandidate()?.slot
@@ -766,9 +876,7 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
             if (crossfade == null && remaining in 1..fadeMs) {
                 crossfade = Fade(upcoming, position, remaining)
                 applyVolume(upcoming, 0f)
-                if (isWave()) {
-                    if (!attemptStart(upcoming)) return
-                } else upcoming.start()
+                if (!attemptStart(upcoming)) return
             }
             val fade = crossfade
             if (fade != null) {
@@ -829,16 +937,21 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
     override fun onAudioFocusChange(change: Int) {
         scope.launch {
             when (change) {
-                AudioManager.AUDIOFOCUS_LOSS -> { resumeAfterFocus = false; pause() }
+                AudioManager.AUDIOFOCUS_LOSS -> pause()
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                    resumeAfterFocus = current?.let(::playing) == true
-                    pause()
+                    resumeAfterFocus = resumeAfterFocus || current?.let(::playing) == true
+                    pausePlayback()
                 }
                 AudioManager.AUDIOFOCUS_GAIN -> if (resumeAfterFocus) {
                     resumeAfterFocus = false
-                    if (current?.let(::playing) == false) toggle()
+                    resume()
                 }
             }
         }
+    }
+
+    private companion object {
+        const val WAVE_START_GRACE_MS = 1_500L
+        const val WAVE_BUFFER_GRACE_MS = 4_000L
     }
 }

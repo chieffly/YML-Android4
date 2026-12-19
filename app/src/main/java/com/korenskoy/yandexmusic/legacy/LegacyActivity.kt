@@ -91,6 +91,8 @@ internal class LegacyActivity : Activity() {
     private var pageId = 0
     private var saveListPosition: (() -> Unit)? = null
     private var active: LegacyAccount? = null
+    private var recoverAccounts = false
+    private var accountLogin: Job? = null
     private val history = ArrayDeque<() -> Unit>()
     private var currentPage: (() -> Unit)? = null
     private var web: WebView? = null
@@ -155,7 +157,14 @@ internal class LegacyActivity : Activity() {
         frame("YML Авто")
         message("Загрузка…")
         task {
-            active = withContext(Dispatchers.IO) { app.accounts.active() }
+            active = try {
+                withContext(Dispatchers.IO) { app.accounts.active() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                recoverAccounts = true
+                null
+            }
             bindAccountState()
             if (active == null) signIn() else {
                 home()
@@ -211,6 +220,7 @@ internal class LegacyActivity : Activity() {
             text("YML Авто", 28).apply { gravity = Gravity.CENTER; setTypeface(null, Typeface.BOLD) },
             margins(bottom = 24)
         )
+        if (recoverAccounts) message("Сохранённые аккаунты недоступны. Войдите в тот же аккаунт, чтобы открыть скачанные треки.")
         largeButton("Войти в Яндекс", tone = HiFi.AccentFill) { go(::openLogin) }
         largeButton("Ввести токен") {
             input("Токен Яндекс Музыки", secret = true) { token -> addAccount(token) }
@@ -283,15 +293,26 @@ internal class LegacyActivity : Activity() {
     }
 
     private fun addAccount(raw: String) {
+        if (accountLogin?.isActive == true) return
         val token = raw.trim()
         if (token.isEmpty() || token.any(Char::isWhitespace)) {
             toast("Введите токен без пробелов"); return
         }
-        task {
-            val result = app.transport.api(token).getAccountStatus().result ?: error("Яндекс не принял токен")
-            check(result.uidString.isNotBlank()) { "Яндекс не вернул идентификатор аккаунта" }
-            val account = LegacyAccount(result.uidString, result.displayUserName, token)
-            withContext(Dispatchers.IO) { app.accounts.add(account) }
+        val recoverUnreadable = recoverAccounts
+        accountLogin = task {
+            val account = try {
+                val result = app.transport.api(token).getAccountStatus().result ?: error("Яндекс не принял токен")
+                check(result.uidString.isNotBlank()) { "Яндекс не вернул идентификатор аккаунта" }
+                LegacyAccount(result.uidString, result.displayUserName, token).also { verified ->
+                    withContext(Dispatchers.IO) { app.accounts.add(verified, recoverUnreadable) }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (currentPage == ::openLogin) signIn()
+                throw failure
+            }
+            recoverAccounts = false
             player.stop()
             active = account
             bindAccountState()

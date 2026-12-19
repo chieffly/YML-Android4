@@ -118,7 +118,7 @@ internal class LegacyLibrary(
         WaveFallback.DOWNLOADS to downloads().map { WaveRecording(it, Group.DOWNLOADS) }
     )
 
-    fun waveRecording(track: TrackDetailsDto, fallback: WaveFallback? = null): WaveRecording? {
+    fun waveRecording(track: TrackDetailsDto, fallback: WaveFallback? = null, codec: String? = null): WaveRecording? {
         // Match saved() when the caller can play from any group.
         val groups = when (fallback) {
             WaveFallback.DOWNLOADS -> listOf(Group.DOWNLOADS)
@@ -127,7 +127,8 @@ internal class LegacyLibrary(
         }
         return groups.firstNotNullOfOrNull { group ->
             val dir = directory(group)
-            record(dir, sidecar(dir, track))?.let { WaveRecording(it, group) }
+            record(dir, sidecar(dir, track))?.takeIf { codec == null || it.codec == codec }
+                ?.let { WaveRecording(it, group) }
         }
     }
 
@@ -137,8 +138,10 @@ internal class LegacyLibrary(
         Group.PLAYBACK -> temporary
     }
 
-    fun saved(track: TrackDetailsDto): LegacyRecording? =
-        sequenceOf(offline, wave, temporary).firstNotNullOfOrNull { dir -> record(dir, sidecar(dir, track)) }
+    fun saved(track: TrackDetailsDto, codec: String? = null): LegacyRecording? =
+        sequenceOf(offline, wave, temporary).firstNotNullOfOrNull { dir ->
+            record(dir, sidecar(dir, track))?.takeIf { codec == null || it.codec == codec }
+        }
 
     fun isDownloaded(track: TrackDetailsDto) = record(offline, sidecar(offline, track)) != null
 
@@ -172,18 +175,19 @@ internal class LegacyLibrary(
     }
 
     suspend fun acquire(
-        track: TrackDetailsDto, group: Group, waveLimit: Long,
+        track: TrackDetailsDto, group: Group, waveLimit: Long, codec: String? = null,
         resolve: suspend () -> LegacyStream
     ): LegacyRecording = withContext(Dispatchers.IO) {
         transfers.getValue(group).withLock {
             val destination = directory(group)
-            val existing = saved(track)
+            val existing = saved(track, codec)
             if (existing != null && group == Group.PLAYBACK) return@withLock existing
-            record(destination, sidecar(destination, track))?.let { return@withLock it }
+            val previous = record(destination, sidecar(destination, track))
+            if (previous != null && (codec == null || previous.codec == codec)) return@withLock previous
             destination.mkdirs()
             val recording = if (existing != null) {
-                val previous = audio(existing) ?: throw IOException("Файл трека недоступен")
-                writeAudio(destination, existing) { part -> previous.copyTo(part, overwrite = true) }
+                val source = audio(existing) ?: throw IOException("Файл трека недоступен")
+                writeAudio(destination, existing) { part -> source.copyTo(part, overwrite = true) }
                 existing
             } else {
                 val stream = resolve()
@@ -192,6 +196,7 @@ internal class LegacyLibrary(
                 writeAudio(destination, downloaded) { part -> download(stream, part) }
                 downloaded
             }
+            if (previous != null && previous.file != recording.file) media(destination, previous).delete()
             if (group == Group.WAVE) trim(wave, waveLimit, recording)
             if (group == Group.PLAYBACK) trim(temporary, 160L * 1024 * 1024, recording)
             if (group == Group.DOWNLOADS) mutableDownloadChanges.update { it + 1 }

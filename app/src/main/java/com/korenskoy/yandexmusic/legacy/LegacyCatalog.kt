@@ -184,10 +184,10 @@ internal class LegacyCatalog(
         return plain?.let { library.saveLyrics(track, it, synced = false); Lyrics.Plain(it) }
     }
 
-    suspend fun stream(track: TrackDetailsDto, highQuality: Boolean): LegacyStream {
+    suspend fun stream(track: TrackDetailsDto, highQuality: Boolean, mp3Only: Boolean = false): LegacyStream {
         val trackId = track.idString.substringBefore(':')
         val numeric = LosslessSigner.parseNumericTrackId(trackId)
-        if (highQuality && numeric != null) {
+        if (highQuality && !mp3Only && numeric != null) {
             val choices = listOf("lossless" to LosslessSigner.LOSSLESS_STRATEGIES, "hq" to LosslessSigner.HQ_STRATEGIES)
             for ((quality, strategies) in choices) {
                 val expected = if (quality == "lossless") "flac" else "mp3"
@@ -207,7 +207,7 @@ internal class LegacyCatalog(
             }
         }
         val variants = api.getTrackDownloadInfo(trackId).result.orEmpty()
-            .filter { !it.preview && it.codec.lowercase() in listOf("mp3", "aac") }
+            .filter { !it.preview && (it.codec.equals("mp3", true) || !mp3Only && it.codec.equals("aac", true)) }
             .sortedWith(compareByDescending<DownloadInfoResponseDto> { it.bitrateInKbps }
                 .thenBy { if (it.codec.equals("mp3", true)) 0 else 1 })
         for (variant in variants) {
