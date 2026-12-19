@@ -27,6 +27,7 @@ import okhttp3.Request
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
+import kotlin.random.Random
 
 @Serializable
 internal data class LegacyRecording(val track: TrackDetailsDto, val codec: String, val bitrate: Int, val file: String) {
@@ -34,12 +35,47 @@ internal data class LegacyRecording(val track: TrackDetailsDto, val codec: Strin
 }
 
 @Serializable
+internal enum class WaveFallback { CACHE, DOWNLOADS }
+
+internal data class WaveRecording(val record: LegacyRecording, val group: LegacyLibrary.Group) {
+    val fallback get() = if (group == LegacyLibrary.Group.DOWNLOADS) WaveFallback.DOWNLOADS else WaveFallback.CACHE
+}
+
+internal fun orderWaveRecordings(
+    groups: Map<WaveFallback, List<WaveRecording>>,
+    currentId: String?,
+    followingId: String?,
+    preferredGroup: WaveFallback,
+    playedDownloads: Set<String>,
+    random: Random = Random.Default
+): List<WaveRecording> = groups.flatMap { (group, records) ->
+    val ordered = when (group) {
+        WaveFallback.CACHE -> {
+            val after = records.indexOfFirst { it.record.track.idString == currentId } + 1
+            records.drop(after) + records.take(after)
+        }
+        WaveFallback.DOWNLOADS -> records.shuffled(random)
+    }
+    ordered
+}.sortedWith(
+    compareBy<WaveRecording> { it.record.track.idString == currentId }
+        .thenBy {
+            it.record.track.idString != followingId ||
+                it.fallback == WaveFallback.DOWNLOADS && it.record.track.idString in playedDownloads
+        }
+        .thenBy { it.fallback != preferredGroup }
+        .thenBy { it.fallback == WaveFallback.DOWNLOADS && it.record.track.idString in playedDownloads }
+)
+
+@Serializable
 internal data class LegacySession(
     val queue: List<TrackDetailsDto>,
     val id: String,
     val position: Int,
     val source: PlaylistSource,
-    val original: List<TrackDetailsDto> = emptyList()
+    val original: List<TrackDetailsDto> = emptyList(),
+    val waveFallback: WaveFallback? = null,
+    val waveAnchor: String? = null
 )
 
 internal class LegacyLibrary(
@@ -73,6 +109,34 @@ internal class LegacyLibrary(
     fun audio(record: LegacyRecording): File? =
         sequenceOf(offline, wave, temporary).map { media(it, record) }.firstOrNull { it.isFile }
 
+    fun audio(recording: WaveRecording): File? =
+        media(directory(recording.group), recording.record).takeIf { it.isFile }
+
+    fun localWaveRecordings(): Map<WaveFallback, List<WaveRecording>> = mapOf(
+        WaveFallback.CACHE to (cachedWave().map { WaveRecording(it, Group.WAVE) } +
+            records(temporary).map { WaveRecording(it, Group.PLAYBACK) }),
+        WaveFallback.DOWNLOADS to downloads().map { WaveRecording(it, Group.DOWNLOADS) }
+    )
+
+    fun waveRecording(track: TrackDetailsDto, fallback: WaveFallback? = null): WaveRecording? {
+        // Match saved() when the caller can play from any group.
+        val groups = when (fallback) {
+            WaveFallback.DOWNLOADS -> listOf(Group.DOWNLOADS)
+            WaveFallback.CACHE -> listOf(Group.WAVE, Group.PLAYBACK)
+            null -> listOf(Group.DOWNLOADS, Group.WAVE, Group.PLAYBACK)
+        }
+        return groups.firstNotNullOfOrNull { group ->
+            val dir = directory(group)
+            record(dir, sidecar(dir, track))?.let { WaveRecording(it, group) }
+        }
+    }
+
+    private fun directory(group: Group) = when (group) {
+        Group.DOWNLOADS -> offline
+        Group.WAVE -> wave
+        Group.PLAYBACK -> temporary
+    }
+
     fun saved(track: TrackDetailsDto): LegacyRecording? =
         sequenceOf(offline, wave, temporary).firstNotNullOfOrNull { dir -> record(dir, sidecar(dir, track)) }
 
@@ -97,11 +161,7 @@ internal class LegacyLibrary(
         resolve: suspend () -> LegacyStream
     ): LegacyRecording = withContext(Dispatchers.IO) {
         transfers.getValue(group).withLock {
-            val destination = when (group) {
-                Group.PLAYBACK -> temporary
-                Group.WAVE -> wave
-                Group.DOWNLOADS -> offline
-            }
+            val destination = directory(group)
             val existing = saved(track)
             if (existing != null && group == Group.PLAYBACK) return@withLock existing
             record(destination, sidecar(destination, track))?.let { return@withLock it }
