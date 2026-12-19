@@ -25,14 +25,8 @@ internal object HiFi {
     val Accent = Color.rgb(92, 161, 255)
     val AccentFill = Color.rgb(45, 122, 232)
 
-    fun backdrop(wide: Boolean, mirror: Boolean): Drawable {
-        val orientation = when {
-            !wide -> GradientDrawable.Orientation.TOP_BOTTOM
-            mirror -> GradientDrawable.Orientation.TL_BR
-            else -> GradientDrawable.Orientation.TR_BL
-        }
-        return GradientDrawable(orientation, intArrayOf(Color.rgb(31, 51, 91), Color.rgb(18, 27, 45), Ground))
-    }
+    fun backdrop(): Drawable = GradientDrawable(GradientDrawable.Orientation.TR_BL,
+        intArrayOf(Color.rgb(31, 51, 91), Color.rgb(18, 27, 45), Ground))
 
     fun shape(color: Int, radius: Float, stroke: Int = Color.TRANSPARENT) = GradientDrawable().apply {
         setColor(color)
@@ -48,12 +42,12 @@ internal object HiFi {
 }
 
 internal enum class HiFiGlyph(val resource: Int) {
-    WAVE(R.drawable.hifi_wave), SEARCH(R.drawable.hifi_search), LIBRARY(R.drawable.hifi_library),
-    CAR(R.drawable.hifi_car), PLAY(R.drawable.hifi_play), PAUSE(R.drawable.hifi_pause),
+    WAVE(R.drawable.hifi_wave), SEARCH(R.drawable.hifi_search), PLAY(R.drawable.hifi_play), PAUSE(R.drawable.hifi_pause),
     NEXT(R.drawable.hifi_next), PREVIOUS(R.drawable.hifi_previous), BACK(R.drawable.hifi_back),
-    DOWN(R.drawable.hifi_down), FORWARD(R.drawable.hifi_forward), MORE(R.drawable.hifi_more),
+    FORWARD(R.drawable.hifi_forward), MORE(R.drawable.hifi_more),
     QUEUE(R.drawable.hifi_queue), SETTINGS(R.drawable.hifi_settings), TUNE(R.drawable.hifi_tune),
-    HEART(R.drawable.hifi_heart), DISLIKE(R.drawable.hifi_dislike), DOWNLOAD(R.drawable.hifi_download),
+    HEART(R.drawable.hifi_heart), HEART_FILLED(R.drawable.hifi_heart_filled),
+    DISLIKE(R.drawable.hifi_dislike), DOWNLOAD(R.drawable.hifi_download),
     MIC(R.drawable.hifi_mic), NOTE(R.drawable.hifi_note), PERSON(R.drawable.hifi_person),
     TIMER(R.drawable.hifi_timer), SHUFFLE(R.drawable.hifi_shuffle), LYRICS(R.drawable.hifi_lyrics)
 }

@@ -13,6 +13,7 @@ import com.korenskoy.yandexmusic.data.player.AudioEffectSession
 import com.korenskoy.yandexmusic.data.player.PlaylistSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
@@ -59,6 +60,8 @@ internal data class LegacyPlaybackState(
 
 internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudioFocusChangeListener {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val sessionIo = Dispatchers.IO.limitedParallelism(1)
     private val audio = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val mutableState = MutableStateFlow(LegacyPlaybackState())
     val state = mutableState.asStateFlow()
@@ -67,6 +70,7 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
     private var original = emptyList<TrackDetailsDto>()
     private var index = -1
     private var source = PlaylistSource.NONE
+    private var restored = false
     private var current: Slot? = null
     private var next: Slot? = null
     private var generation = 0
@@ -91,6 +95,13 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
         val relay: LegacyAudioRelay?
     ) {
         var ready = false
+        var hasPlayed = false
+            private set
+
+        fun start() {
+            player.start()
+            hasPlayed = true
+        }
 
         fun close() {
             player.release()
@@ -109,14 +120,36 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
 
     fun queueSnapshot() = queue.toList()
 
-    fun upcoming(limit: Int): List<TrackDetailsDto> {
-        val start = (index + 1).coerceIn(0, queue.size)
-        return queue.subList(start, (start + limit).coerceAtMost(queue.size))
+    suspend fun restoreSession(selected: LegacyAccount) {
+        if (account != null) return
+        val request = generation
+        val snapshot = withContext(sessionIo) { app.library(selected).session() } ?: return
+        if (request == generation && account == null) applySession(selected, snapshot)
     }
 
-    fun playUpcoming(offset: Int) = playQueued((index + 1).coerceAtLeast(0) + offset)
+    private fun applySession(selected: LegacyAccount, snapshot: LegacySession): Boolean {
+        val resume = snapshot.queue.indexOfFirst { it.idString == snapshot.id }
+        val track = snapshot.queue.getOrNull(resume) ?: return false
+        val duration = (track.durationMs ?: 0).coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
+        val position = snapshot.position.coerceIn(0, if (duration > 0) duration else Int.MAX_VALUE)
+        account = selected
+        queue = snapshot.queue
+        original = snapshot.original.ifEmpty { queue }
+        index = resume
+        source = snapshot.source
+        waveWasOnline = source == PlaylistSource.VIBE
+        restored = true
+        mutableState.value = LegacyPlaybackState(track, position, duration, source = source)
+        return true
+    }
 
-    fun isWaveSession(): Boolean = source == PlaylistSource.VIBE || source == PlaylistSource.OFFLINE && waveWasOnline
+    fun upcomingTrack(): TrackDetailsDto? {
+        if (index !in queue.indices) return null
+        val following = queue.getOrNull(index + 1)
+        if (following != null) return following
+        val wave = source == PlaylistSource.VIBE || source == PlaylistSource.OFFLINE && waveWasOnline
+        return queue.firstOrNull().takeIf { !wave && queue.size > 1 }
+    }
 
     fun play(account: LegacyAccount, tracks: List<TrackDetailsDto>, start: Int, source: PlaylistSource) {
         if (start !in tracks.indices) return
@@ -182,6 +215,11 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
     }
 
     fun seek(position: Int) {
+        if (restored) {
+            val state = mutableState.value
+            mutableState.value = state.copy(position = position.coerceIn(0, state.duration))
+            return
+        }
         val slot = current?.takeIf { it.ready } ?: return
         resetPreload()
         slot.player.seekTo(position.coerceIn(0, duration(slot)))
@@ -190,7 +228,8 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
     }
 
     fun previous() {
-        val previous = PlaybackQueue.previousIndex(index, position(current).toLong())
+        val progress = if (restored) mutableState.value.position else position(current)
+        val previous = PlaybackQueue.previousIndex(index, progress.toLong())
         if (previous != null) launchTrack(previous) else seek(0)
     }
 
@@ -208,20 +247,18 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
         val active = current
         if (active == null) {
             if (mutableState.value.loading) return
-            val selected = runCatching { app.accounts.active() }.getOrNull() ?: return
-            val snapshot = app.library(selected).session() ?: return
-            account = selected
-            queue = snapshot.queue
-            original = snapshot.original.ifEmpty { queue }
-            source = snapshot.source
-            waveWasOnline = source == PlaylistSource.VIBE
-            val resume = queue.indexOfFirst { it.idString == snapshot.id }
-            if (resume in queue.indices) launchTrack(resume, snapshot.position)
+            if (!restored) {
+                val selected = runCatching { app.accounts.active() }.getOrNull() ?: return
+                val snapshot = app.library(selected).session() ?: return
+                if (!applySession(selected, snapshot)) return
+            }
+            launchTrack(index, mutableState.value.position)
         } else if (active.ready) {
             if (playing(active)) pause() else if (focus()) {
                 startWhenReady = true
-                active.player.start()
-                if (crossfade != null && next?.ready == true) next?.player?.start()
+                active.start()
+                if (crossfade != null) next?.takeIf { it.ready }?.start()
+                remember()
                 LegacyPlaybackService.send(app, LegacyPlaybackService.REFRESH)
                 publish()
             }
@@ -248,6 +285,7 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
         original = emptyList()
         index = -1
         source = PlaylistSource.NONE
+        restored = false
         account = null
         audio.abandonAudioFocus(this)
         AudioEffectSession.announceClose(app)
@@ -264,6 +302,7 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
         current?.close()
         current = null
         index = position
+        restored = false
         if (!fromFile) startWhenReady = true
         mutableState.value = LegacyPlaybackState(track, loading = true, source = source)
         LegacyPlaybackService.send(app, LegacyPlaybackService.REFRESH)
@@ -329,10 +368,11 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
             media.setOnPreparedListener {
                 if (request != generation) return@setOnPreparedListener
                 slot.ready = true
-                if (resume > 0) media.seekTo(resume.coerceAtMost(duration(slot)))
+                val resumePosition = resume.coerceIn(0, duration(slot))
+                if (resumePosition > 0) media.seekTo(resumePosition)
                 if (start) {
-                    if (startWhenReady && focus()) media.start()
-                    started(slot)
+                    if (startWhenReady && focus()) slot.start()
+                    started(slot, resumePosition)
                 }
             }
             media.setOnCompletionListener {
@@ -353,10 +393,12 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
         return slot
     }
 
-    private fun started(slot: Slot) {
+    private fun started(slot: Slot, resumePosition: Int = 0) {
         AudioEffectSession.announceOpen(app)
-        mutableState.value = LegacyPlaybackState(slot.track, position(slot), duration(slot), playing(slot),
+        val progress = maxOf(resumePosition, position(slot))
+        mutableState.value = LegacyPlaybackState(slot.track, progress, duration(slot), playing(slot),
             quality = slot.quality, source = source)
+        remember(progress)
         if (source == PlaylistSource.VIBE) {
             val selected = account ?: return
             scope.launch { app.catalog(selected).feedback("trackStarted", slot.track, 0) }
@@ -430,7 +472,7 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
             crossfade = null
             index = ready.index
             ready.player.setVolume(1f, 1f)
-            if (!playing(ready) && focus()) ready.player.start()
+            if (!playing(ready) && focus()) ready.start()
             started(ready)
             return
         }
@@ -478,7 +520,7 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
             if (crossfade == null && remaining in 1..fadeMs) {
                 crossfade = Fade(position, remaining)
                 upcoming.player.setVolume(0f, 0f)
-                upcoming.player.start()
+                upcoming.start()
             }
             val fade = crossfade
             if (fade != null) {
@@ -490,10 +532,7 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
             }
         }
         publish()
-        if (now - lastSave >= 5_000) {
-            lastSave = now
-            remember()
-        }
+        if (now - lastSave >= 5_000) remember()
     }
 
     private fun resetPreload() {
@@ -514,12 +553,13 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
         )
     }
 
-    private fun remember() {
+    private fun remember(checkpoint: Int? = null) {
         val selected = account ?: return
-        val slot = current?.takeIf { it.ready } ?: return
-        val session = LegacySession(PlaybackQueue.snapshotWindow(queue, index), slot.track.idString, position(slot), source,
+        val slot = current?.takeIf { it.hasPlayed } ?: return
+        lastSave = SystemClock.elapsedRealtime()
+        val session = LegacySession(PlaybackQueue.snapshotWindow(queue, index), slot.track.idString, checkpoint ?: position(slot), source,
             PlaybackQueue.snapshotWindow(original, original.indexOfFirst { it.idString == slot.track.idString }))
-        scope.launch(Dispatchers.IO) { runCatching { app.library(selected).saveSession(session) } }
+        scope.launch(sessionIo) { runCatching { app.library(selected).saveSession(session) } }
     }
 
     private fun position(slot: Slot?) = if (slot?.ready == true) runCatching { slot.player.currentPosition }.getOrDefault(0) else 0

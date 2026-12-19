@@ -1,24 +1,28 @@
 package com.korenskoy.yandexmusic.legacy
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
-import android.content.res.Configuration
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.LayerDrawable
+import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.text.InputType
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.WebView
@@ -77,49 +81,63 @@ internal class LegacyActivity : Activity() {
     private var web: WebView? = null
 
     private lateinit var root: LinearLayout
+    private lateinit var navigation: ScrollView
+    private lateinit var destinations: LinearLayout
+    private lateinit var content: LinearLayout
     private lateinit var body: LinearLayout
-    private lateinit var headerTools: LinearLayout
-    private enum class Section { WAVE, SEARCH, MUSIC, CAR }
+    private var renderedScale = 0f
+    private enum class Section(val label: String, val glyph: HiFiGlyph) {
+        WAVE("Волна", HiFiGlyph.WAVE),
+        LYRICS("Текст", HiFiGlyph.LYRICS),
+        DOWNLOADS("Скачанные", HiFiGlyph.DOWNLOAD),
+        PLAYLISTS("Плейлисты", HiFiGlyph.QUEUE),
+        LIKED("Любимое", HiFiGlyph.HEART),
+        SEARCH("Поиск", HiFiGlyph.SEARCH),
+        SETTINGS("Настройки", HiFiGlyph.SETTINGS)
+    }
     private var section = Section.WAVE
-    private var miniTitle: TextView? = null
-    private var miniSubtitle: TextView? = null
-    private var miniCover: HiFiArtwork? = null
-    private var miniPlay: ImageView? = null
-    private var miniPlaying: Boolean? = null
-    private var details: TextView? = null
-    private var performer: TextView? = null
-    private var elapsed: TextView? = null
-    private var remaining: TextView? = null
-    private var seek: SeekBar? = null
-    private var cover: HiFiArtwork? = null
-    private var lyricsPanel: View? = null
-    private var dial: HiFiDial? = null
-    private var waveScreen = false
-    private var nowPlayingNext: LinearLayout? = null
-    private var shownNextIds = emptyList<String>()
-    private var miniTrackId: String? = null
+    private lateinit var details: TextView
+    private lateinit var performer: TextView
+    private lateinit var elapsed: TextView
+    private lateinit var remaining: TextView
+    private lateinit var seek: SeekBar
+    private lateinit var cover: HiFiArtwork
+    private lateinit var dial: HiFiDial
+    private lateinit var likeButton: ImageView
+    private lateinit var downloadButton: ImageView
+    private var accountStateJob: Job? = null
+    private var playerDownloadJob: Job? = null
+    private lateinit var nowPlayingNext: LinearLayout
+    private var shownNext: TrackDetailsDto? = null
+    private var playerTrack: TrackDetailsDto? = null
     private val coverCache = object : LruCache<String, Bitmap>(4 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
     private val coverRequests = Semaphore(3)
-    private val coverJobs = mutableSetOf<Job>()
-    private var lyricsText: TextView? = null
-    private var lyrics: Lyrics? = null
+    private val pageCoverJobs = mutableSetOf<Job>()
+    private var currentLyrics: LinearLayout? = null
+    private var syncedLyrics: Lyrics.Synced? = null
+    private var syncedLines = emptyList<TextView>()
+    private var highlightedLine = -1
     private var lyricTrackId: String? = null
-    private var playerTrackId: String? = null
     private var lyricsJob: Job? = null
     private var userSeeking = false
     private var playbackError: String? = null
-    private var forcedLyrics = false
     private var downloadStatus: TextView? = null
+    private var waveApply: Job? = null
+    private var searchField: EditText? = null
+    private var voiceStatus: TextView? = null
+    private var voiceRecognizer: SpeechRecognizer? = null
+    private var voicePermissionPage = -1
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         volumeControlStream = android.media.AudioManager.STREAM_MUSIC
-        frame("YML Авто", navigation = false)
+        frame("YML Авто")
         message("Загрузка…")
         task {
             active = withContext(Dispatchers.IO) { app.accounts.active() }
+            bindAccountState()
             if (active == null) signIn() else {
                 home()
                 active?.let(::downloadLikedIfEnabled)
@@ -130,6 +148,7 @@ internal class LegacyActivity : Activity() {
     }
 
     override fun onDestroy() {
+        stopVoiceSearch()
         web?.destroy()
         scope.cancel()
         super.onDestroy()
@@ -139,9 +158,9 @@ internal class LegacyActivity : Activity() {
         if (history.isEmpty()) super.onBackPressed() else history.removeLast().invoke()
     }
 
-    override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-        if (web == null) currentPage?.invoke()
+    override fun onStop() {
+        stopVoiceSearch()
+        super.onStop()
     }
 
     private fun go(screen: () -> Unit) {
@@ -154,54 +173,16 @@ internal class LegacyActivity : Activity() {
         screen()
     }
 
-    private fun home(car: Boolean = app.settings.getBoolean("start_car", false)) {
+    private fun home() {
         if (active == null) { signIn(); return }
-        if (car) { nowPlaying(car = true); return }
-        currentPage = { home(false) }
-        frame("Моя волна", tab = Section.WAVE)
-        headerButton(HiFiGlyph.TUNE, "Настроить Мою волну", ::tuneWave)
-        headerButton(HiFiGlyph.SETTINGS, "Настройки") { go(::settings) }
-        waveScreen = true
-        val wide = wide()
-        val stage = if (wide) horizontal() else vertical()
-        stage.gravity = Gravity.CENTER_VERTICAL
-        val disc = HiFiDial(this, ring = true).apply {
-            contentDescription = "Включить Мою волну"
-            setOnClickListener {
-                val state = player.state.value
-                if (player.isWaveSession()) player.toggle()
-                else if (!state.loading || state.source != PlaylistSource.VIBE) active?.let(player::wave)
-            }
-        }
-        dial = disc
-        val diameter = if (wide) (logicalHeight() * .60f).toInt().coerceIn(126, 238)
-            else (logicalWidth() * .56f).toInt().coerceIn(148, 244)
-        stage.addView(disc, LinearLayout.LayoutParams(dp(diameter), dp(diameter)).apply {
-            gravity = Gravity.CENTER
-            if (wide) rightMargin = dp(18) else topMargin = dp(8)
-        })
-        val information = vertical()
-        val metadata = horizontal().apply { gravity = Gravity.CENTER_VERTICAL }
-        metadata.addView(iconButton(HiFiGlyph.DISLIKE, "Не нравится", action = { reactOnWave(like = false) }), square(48))
-        val names = vertical()
-        details = trackTitle(size = if (wide) 25 else 23, centered = true).also(names::addView)
-        performer = trackSubtitle(centered = true).also(names::addView)
-        metadata.addView(names, LinearLayout.LayoutParams(0, -2, 1f))
-        metadata.addView(iconButton(HiFiGlyph.HEART, "Мне нравится", action = { reactOnWave(like = true) }), square(48))
-        information.addView(metadata, margins(top = 12))
-        val next = horizontal().apply { gravity = Gravity.CENTER_VERTICAL }
-        next.addView(sectionTitle("Дальше в волне"), LinearLayout.LayoutParams(0, -2, 1f))
-        next.addView(button("Очередь", Color.TRANSPARENT, ::queue))
-        information.addView(next, margins(top = 14))
-        nowPlayingNext = horizontal().also(information::addView)
-        stage.addView(information, if (wide) LinearLayout.LayoutParams(0, -2, 1f) else margins())
-        body.addView(stage)
-        showPlayback(player.state.value)
+        currentPage = ::home
+        frame("Моя волна", Section.WAVE)
+        tuneWave()
     }
 
-    private fun signIn(replace: Boolean = true) {
-        currentPage = { signIn(replace) }
-        frame("Вход в Яндекс", navigation = !replace)
+    private fun signIn() {
+        currentPage = ::signIn
+        frame("Вход в Яндекс")
         val brand = ImageView(this).apply {
             setImageResource(com.korenskoy.yandexmusic.R.mipmap.ic_launcher)
             scaleType = ImageView.ScaleType.FIT_CENTER
@@ -209,62 +190,69 @@ internal class LegacyActivity : Activity() {
         }
         body.addView(brand, square(88).apply { gravity = Gravity.CENTER; topMargin = dp(28); bottomMargin = dp(22) })
         body.addView(text("YML Авто", 28).apply { gravity = Gravity.CENTER; setTypeface(null, Typeface.BOLD) }, margins(bottom = 24))
-        largeButton("Войти в Яндекс", tone = HiFi.AccentFill, action = ::openLogin)
+        largeButton("Войти в Яндекс", tone = HiFi.AccentFill) { go(::openLogin) }
         largeButton("Ввести токен") {
             input("Токен Яндекс Музыки", secret = true) { token -> addAccount(token) }
         }
     }
 
-    private fun reactOnWave(like: Boolean, waveOnly: Boolean = true) {
+    private fun togglePlayerFavorite() {
         val account = active ?: return
-        val track = player.state.value.track?.takeIf { !waveOnly || player.isWaveSession() } ?: return
+        val track = player.state.value.track ?: return
+        val add = track.idString.substringBefore(':') !in app.library(account).favoriteIds.value.orEmpty()
         task {
-            if (like) {
-                app.catalog(account).like(track, true)
-                if (app.settings.getBoolean("download_liked", false)) app.downloads.start(account, listOf(track))
-                toast("Добавлено в «Мне нравится»")
-            } else {
-                app.catalog(account).dislike(track, true)
-            if (player.state.value.track?.idString == track.idString) player.next()
+            app.catalog(account).like(track, add)
+            if (active?.id != account.id) return@task
+            if (add && app.settings.getBoolean("download_liked", false)) {
+                app.downloads.start(account, listOf(track))
             }
+            toast(if (add) "Добавлено в «Мне нравится»" else "Убрано из «Мне нравится»")
+            if (currentPage == ::liked) liked()
+        }
+    }
+
+    private fun dislikeCurrentTrack() {
+        val account = active ?: return
+        val track = player.state.value.track ?: return
+        task {
+            app.catalog(account).dislike(track, true)
+            if (active?.id == account.id && player.state.value.track?.idString == track.idString) player.next()
         }
     }
 
     private fun openLogin() {
-        go {
-            currentPage = ::openLogin
-            frame("Вход в Яндекс", navigation = false, scroll = false)
-            val browser = WebView(this)
-            web = browser
-            browser.settings.javaScriptEnabled = true
-            browser.settings.domStorageEnabled = true
-            browser.settings.allowFileAccess = false
-            browser.settings.allowContentAccess = false
-            browser.settings.allowFileAccessFromFileURLs = false
-            browser.settings.allowUniversalAccessFromFileURLs = false
-            browser.webViewClient = object : WebViewClient() {
-                override fun shouldInterceptRequest(view: WebView, url: String): WebResourceResponse? {
-                    if (Uri.parse(url).scheme.equals("http", true)) {
-                        return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
-                    }
-                    return null
+        currentPage = ::openLogin
+        frame("Вход в Яндекс", scroll = false)
+        val browser = WebView(this)
+        web = browser
+        browser.settings.javaScriptEnabled = true
+        browser.settings.domStorageEnabled = true
+        browser.settings.allowFileAccess = false
+        browser.settings.allowContentAccess = false
+        browser.settings.allowFileAccessFromFileURLs = false
+        browser.settings.allowUniversalAccessFromFileURLs = false
+        browser.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(view: WebView, url: String): WebResourceResponse? {
+                if (Uri.parse(url).scheme.equals("http", true)) {
+                    return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
                 }
-
-                override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
-                    val address = Uri.parse(url)
-                    if (!trustedLogin(address)) return true
-                    val token = address.fragment?.split('&')?.firstOrNull { it.startsWith("access_token=") }
-                        ?.substringAfter('=')?.takeIf(String::isNotBlank) ?: return false
-                    view.stopLoading()
-                    frame("Вход в Яндекс", navigation = false)
-                    message("Проверяем аккаунт…")
-                    addAccount(token)
-                    return true
-                }
+                return null
             }
-            body.addView(browser, LinearLayout.LayoutParams(-1, 0, 1f))
-            browser.loadUrl(AUTH_URL)
+
+            override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
+                val address = Uri.parse(url)
+                if (!trustedLogin(address)) return true
+                val token = address.fragment?.split('&')?.firstOrNull { it.startsWith("access_token=") }
+                    ?.substringAfter('=')?.takeIf(String::isNotBlank) ?: return false
+                view.stopLoading()
+                frame("Вход в Яндекс")
+                message("Проверяем аккаунт…")
+                addAccount(token)
+                return true
+            }
         }
+        body.addView(browser, LinearLayout.LayoutParams(-1, 0, 1f))
+        browser.loadUrl(AUTH_URL)
     }
 
     private fun trustedLogin(uri: Uri): Boolean {
@@ -283,6 +271,7 @@ internal class LegacyActivity : Activity() {
             withContext(Dispatchers.IO) { app.accounts.add(account) }
             player.stop()
             active = account
+            bindAccountState()
             top { home() }
         }
     }
@@ -290,7 +279,7 @@ internal class LegacyActivity : Activity() {
     private fun accounts() {
         currentPage = ::accounts
         frame("Аккаунты")
-        largeButton("Добавить аккаунт") { go { signIn(replace = false) } }
+        largeButton("Добавить аккаунт") { go(::signIn) }
         load {
             val entries = withContext(Dispatchers.IO) { app.accounts.all() }
             for (account in entries) {
@@ -314,14 +303,30 @@ internal class LegacyActivity : Activity() {
         if (previous != active?.id) {
             player.stop()
             app.downloads.stop()
+            bindAccountState()
         }
         top { if (active == null) signIn() else home() }
+    }
+
+    private fun bindAccountState() {
+        accountStateJob?.cancel()
+        playerDownloadJob?.cancel()
+        showPlayerFavorite()
+        showPlayerDownload(false)
+        val account = active ?: return
+        val library = app.library(account)
+        accountStateJob = scope.launch {
+            launch { player.restoreSession(account) }
+            launch { attempt { app.catalog(account).refreshFavoriteIds() } }
+            launch { library.favoriteIds.collect { showPlayerFavorite() } }
+            library.downloadChanges.collect { refreshPlayerDownload() }
+        }
     }
 
     private fun search(query: String = "", index: Int = 0) {
         val account = active ?: return
         currentPage = { search(query, index) }
-        frame("Поиск", tab = Section.SEARCH)
+        frame("Поиск", Section.SEARCH)
         val tools = horizontal().apply { gravity = Gravity.CENTER_VERTICAL }
         val capsule = horizontal().apply {
             gravity = Gravity.CENTER_VERTICAL
@@ -339,6 +344,7 @@ internal class LegacyActivity : Activity() {
             setPadding(0, 0, dp(2), 0)
             imeOptions = EditorInfo.IME_ACTION_SEARCH
         }
+        searchField = field
         val submit = {
             field.text.toString().trim().takeIf(String::isNotEmpty)?.let {
                 (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(field.windowToken, 0)
@@ -349,8 +355,13 @@ internal class LegacyActivity : Activity() {
         capsule.addView(iconButton(HiFiGlyph.SEARCH, "Найти", submit, Color.TRANSPARENT, HiFi.Secondary), square(42))
         capsule.addView(field, LinearLayout.LayoutParams(0, -1, 1f))
         tools.addView(capsule, LinearLayout.LayoutParams(0, dp(49), 1f))
-        tools.addView(iconButton(HiFiGlyph.MIC, "Голосовой поиск", ::voiceSearch), square(48).apply { leftMargin = dp(8) })
+        tools.addView(iconButton(HiFiGlyph.MIC, "Голосовой поиск или остановка записи", ::voiceSearch),
+            square(46).apply { leftMargin = dp(6) })
         body.addView(tools, margins(bottom = 10))
+        voiceStatus = text("", 14, HiFi.Accent).apply {
+            visibility = View.GONE
+            if (Build.VERSION.SDK_INT >= 19) accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }.also { body.addView(it, margins(bottom = 10)) }
         field.setOnEditorActionListener { _, action, _ ->
             if (action == EditorInfo.IME_ACTION_SEARCH) { submit(); true } else false
         }
@@ -397,17 +408,95 @@ internal class LegacyActivity : Activity() {
     }
 
     private fun voiceSearch() {
+        val field = searchField ?: return
+        if (voiceRecognizer != null) {
+            stopVoiceSearch()
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            showVoiceStatus("На устройстве нет службы распознавания речи")
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 23 && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            voicePermissionPage = pageId
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), VOICE_REQUEST)
+            return
+        }
+        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(field.windowToken, 0)
+        val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+        voiceRecognizer = recognizer
+        recognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {
+                if (voiceRecognizer === recognizer) showVoiceStatus("Слушаю…")
+            }
+            override fun onBeginningOfSpeech() = Unit
+            override fun onRmsChanged(rmsdB: Float) = Unit
+            override fun onBufferReceived(buffer: ByteArray?) = Unit
+            override fun onEndOfSpeech() {
+                if (voiceRecognizer === recognizer) showVoiceStatus("Распознаю…")
+            }
+            override fun onPartialResults(results: Bundle?) {
+                if (voiceRecognizer !== recognizer) return
+                recognizedText(results)?.let {
+                    field.setText(it)
+                    field.setSelection(field.length())
+                }
+            }
+            override fun onResults(results: Bundle?) {
+                if (voiceRecognizer !== recognizer) return
+                val query = recognizedText(results)
+                stopVoiceSearch()
+                if (query == null) showVoiceStatus("Речь не распознана") else search(query)
+            }
+            override fun onError(error: Int) {
+                if (voiceRecognizer !== recognizer) return
+                stopVoiceSearch()
+                showVoiceStatus(when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Речь не распознана"
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Нужен доступ к микрофону"
+                    else -> "Не удалось распознать речь"
+                })
+            }
+            override fun onEvent(eventType: Int, params: Bundle?) = Unit
+        })
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU")
-        runCatching { startActivityForResult(intent, VOICE_REQUEST) }.onFailure { toast("На устройстве нет распознавания речи") }
+            .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        showVoiceStatus("Подключаю микрофон…")
+        try {
+            recognizer.startListening(intent)
+        } catch (_: RuntimeException) {
+            stopVoiceSearch()
+            showVoiceStatus("Не удалось запустить распознавание речи")
+        }
     }
 
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == VOICE_REQUEST && resultCode == RESULT_OK) {
-            data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let { top { search(it) } }
+    private fun recognizedText(results: Bundle?) = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+        ?.firstOrNull()?.trim()?.takeIf(String::isNotEmpty)
+
+    private fun showVoiceStatus(status: String) {
+        voiceStatus?.apply {
+            updateText(status)
+            visibility = if (status.isEmpty()) View.GONE else View.VISIBLE
         }
+    }
+
+    private fun stopVoiceSearch() {
+        val recognizer = voiceRecognizer ?: return
+        voiceRecognizer = null
+        recognizer.destroy()
+        showVoiceStatus("")
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, results)
+        if (requestCode != VOICE_REQUEST) return
+        val stillSearching = voicePermissionPage == pageId
+        voicePermissionPage = -1
+        if (!stillSearching) return
+        if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) voiceSearch()
+        else showVoiceStatus("Разрешите доступ к микрофону для голосового поиска")
     }
 
     private fun artist(artist: ArtistDto) {
@@ -430,67 +519,24 @@ internal class LegacyActivity : Activity() {
         load { trackList(app.catalog(account).album(id)?.tracks.orEmpty(), PlaylistSource.SEARCH) }
     }
 
-    private fun music() {
-        val account = active ?: return
-        currentPage = ::music
-        frame("Моя музыка", tab = Section.MUSIC)
-        headerButton(HiFiGlyph.SETTINGS, "Настройки") { go(::settings) }
-        val play = horizontal()
-        play.addView(button("Слушать", HiFi.AccentFill) {
-            task {
-                val tracks = app.catalog(account).liked()
-                if (tracks.isEmpty()) toast("Список «Мне нравится» пуст")
-                else {
-                    player.play(account, tracks, 0, PlaylistSource.LIBRARY)
-                    go { nowPlaying(false) }
-                }
-            }
-        }.withIcon(HiFiGlyph.PLAY), LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
-        play.addView(button("Перемешать") {
-            task {
-                val tracks = app.catalog(account).liked()
-                if (tracks.isEmpty()) toast("Список «Мне нравится» пуст")
-                else {
-                    if (!app.settings.getBoolean("shuffle", false)) app.settings.edit().putBoolean("shuffle", true).apply()
-                    player.play(account, tracks, tracks.indices.random(), PlaylistSource.LIBRARY)
-                    go { nowPlaying(false) }
-                }
-            }
-        }.withIcon(HiFiGlyph.SHUFFLE), LinearLayout.LayoutParams(0, -2, 1f))
-        body.addView(play, margins(bottom = 12))
-        row("Мне нравится", glyph = HiFiGlyph.HEART) { go(::liked) }
-        row("Скачанные", glyph = HiFiGlyph.DOWNLOAD) { go(::downloads) }
-        row("Плейлисты", glyph = HiFiGlyph.QUEUE) { go(::playlists) }
-        load {
-            val recent = attempt { app.catalog(account).liked() }.orEmpty().take(6)
-            if (recent.isNotEmpty()) {
-                body.addView(sectionTitle("Недавно понравились"))
-                addArtworkGrid(recent) { at -> player.play(account, recent, at, PlaylistSource.LIBRARY) }
-            }
-        }
-    }
-
-    private fun addArtworkGrid(tracks: List<TrackDetailsDto>, play: (Int) -> Unit) {
-        val columns = if (wide()) 3 else 2
-        val size = ((logicalWidth() - if (wide()) 142 else 52) / columns).coerceIn(72, 158)
-        tracks.chunked(columns).forEachIndexed { rowIndex, group ->
-            val shelf = horizontal()
-            for ((column, track) in group.withIndex()) {
-                val card = artworkCard(track, size) { play(rowIndex * columns + column) }
-                shelf.addView(card, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(8) })
-            }
-            repeat(columns - group.size) { shelf.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f)) }
-            body.addView(shelf, margins(bottom = 14))
-        }
-    }
-
     private fun liked() {
         val account = active ?: return
         currentPage = ::liked
-        frame("Мне нравится", tab = Section.MUSIC)
+        frame("Любимое", Section.LIKED)
         load {
             val tracks = app.catalog(account).liked()
-            if (tracks.isNotEmpty()) largeButton("Скачать все") { saveTracks(account, tracks) }
+            if (tracks.isNotEmpty()) {
+                val actions = horizontal()
+                actions.addView(button("Слушать", HiFi.AccentFill) {
+                    player.play(account, tracks, 0, PlaylistSource.LIBRARY)
+                }.withIcon(HiFiGlyph.PLAY), LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
+                actions.addView(button("Перемешать") {
+                    app.settings.edit().putBoolean("shuffle", true).apply()
+                    player.play(account, tracks, tracks.indices.random(), PlaylistSource.LIBRARY)
+                }.withIcon(HiFiGlyph.SHUFFLE), LinearLayout.LayoutParams(0, -2, 1f))
+                body.addView(actions, margins(bottom = 6))
+                largeButton("Скачать все") { saveTracks(account, tracks) }
+            }
             trackList(tracks, PlaylistSource.LIBRARY)
         }
     }
@@ -498,7 +544,7 @@ internal class LegacyActivity : Activity() {
     private fun playlists() {
         val account = active ?: return
         currentPage = ::playlists
-        frame("Плейлисты", tab = Section.MUSIC)
+        frame("Плейлисты", Section.PLAYLISTS)
         largeButton("Создать плейлист") {
             input("Название плейлиста") { title -> task { app.catalog(account).createPlaylist(title); playlists() } }
         }
@@ -512,7 +558,7 @@ internal class LegacyActivity : Activity() {
     private fun playlist(list: UserPlaylistDto) {
         val account = active ?: return
         currentPage = { playlist(list) }
-        frame(list.title ?: "Плейлист", tab = Section.MUSIC)
+        frame(list.title ?: "Плейлист")
         load {
             val (fresh, tracks) = app.catalog(account).playlist(list)
             if (tracks.isNotEmpty()) largeButton("Скачать плейлист") { saveTracks(account, tracks) }
@@ -536,7 +582,7 @@ internal class LegacyActivity : Activity() {
     private fun downloads() {
         val account = active ?: return
         currentPage = ::downloads
-        frame("Скачанные", tab = Section.MUSIC)
+        frame("Скачанные", Section.DOWNLOADS)
         downloadStatus = text("", 15).also(body::addView)
         showDownloads(app.downloads.progress.value)
         largeButton("Обновить список", ::downloads)
@@ -549,6 +595,16 @@ internal class LegacyActivity : Activity() {
     private fun saveTracks(account: LegacyAccount, tracks: List<TrackDetailsDto>) {
         if (app.downloads.start(account, tracks)) toast("Загрузка началась")
         else toast("Уже выполняется загрузка")
+    }
+
+    private fun downloadCurrentTrack() {
+        val account = active ?: return
+        val track = player.state.value.track ?: return
+        task {
+            val saved = withContext(Dispatchers.IO) { app.library(account).isDownloaded(track) }
+            if (active?.id != account.id) return@task
+            if (saved) toast("Трек уже скачан") else saveTracks(account, listOf(track))
+        }
     }
 
     private fun downloadLikedIfEnabled(account: LegacyAccount) {
@@ -598,18 +654,8 @@ internal class LegacyActivity : Activity() {
         val account = active ?: return
         val catalog = app.catalog(account)
         val actions = linkedMapOf<String, () -> Unit>(
-            "Воспроизвести следующим" to { player.enqueue(track, immediately = true) },
-            "В конец очереди" to { player.enqueue(track, immediately = false) },
-            "Мне нравится" to {
-                task {
-                    catalog.like(track, true)
-                    if (app.settings.getBoolean("download_liked", false)) app.downloads.start(account, listOf(track))
-                    toast("Добавлено в «Мне нравится»")
-                }
-            },
-            "Убрать из «Мне нравится»" to { task { catalog.like(track, false); if (source == PlaylistSource.LIBRARY) liked() } },
-            "Не нравится" to { task { catalog.dislike(track, true) } },
-            "Убрать дизлайк" to { task { catalog.dislike(track, false) } },
+            "Воспроизвести следующим" to { player.enqueue(track, immediately = true); showUpcoming() },
+            "В конец очереди" to { player.enqueue(track, immediately = false); showUpcoming() },
             "Добавить в плейлист" to {
                 task {
                     val choices = catalog.playlists().filterNot { it.isLikedByUser }
@@ -618,9 +664,7 @@ internal class LegacyActivity : Activity() {
                             task { catalog.insert(choices[i], track); toast("Трек добавлен") }
                         }
                 }
-            },
-            "Скачать" to { saveTracks(account, listOf(track)) },
-            "Текст песни" to { go { standaloneLyrics(track) } }
+            }
         )
         if (source == PlaylistSource.OFFLINE) actions["Удалить скачанный трек"] = {
             task { withContext(Dispatchers.IO) { app.library(account).deleteDownload(track) }; downloads() }
@@ -646,113 +690,97 @@ internal class LegacyActivity : Activity() {
         options(track.title ?: "Трек", actions.keys.toList()) { actions.values.elementAt(it).invoke() }
     }
 
-    private fun nowPlaying(car: Boolean) {
-        currentPage = { nowPlaying(car) }
-        val wide = wide()
-        val mirrored = car && wide && app.settings.getBoolean("right_wheel", false)
-        frame(if (car) "В авто" else "Сейчас играет", navigation = false, playerHeader = true,
-            tab = if (car) Section.CAR else null, mirroredBackdrop = mirrored)
-        if (car && history.isEmpty()) headerButton(HiFiGlyph.BACK, "Вернуться к Музыке") { top { home(false) } }
-        headerButton(HiFiGlyph.LYRICS, "Показать или скрыть текст песни") {
-            forcedLyrics = !forcedLyrics
-            lyricTrackId = null
-            showPlayback(player.state.value)
-        }
-        headerButton(HiFiGlyph.TIMER, "Таймер сна", ::sleep)
-        headerButton(HiFiGlyph.QUEUE, "Очередь и перемешивание", ::queue)
-        val panel = if (wide) horizontal() else vertical()
-        panel.gravity = Gravity.CENTER_VERTICAL
-        val artwork = FrameLayout(this)
-        cover = HiFiArtwork(this, dp(22).toFloat()).apply {
+    private fun playbackPanel() = vertical().apply {
+        setPadding(dp(16), dp(6), dp(16), dp(12))
+        val header = horizontal().apply { gravity = Gravity.CENTER_VERTICAL }
+        header.addView(sectionTitle("Сейчас играет"), LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(iconButton(HiFiGlyph.TIMER, "Таймер сна", ::sleep), square(42))
+        header.addView(iconButton(HiFiGlyph.QUEUE, "Очередь и перемешивание", ::queue), square(42).apply {
+            leftMargin = dp(6)
+        })
+        addView(header)
+
+        val playerBody = vertical()
+        val fullCover = HiFiArtwork(context, dp(22).toFloat()).apply {
             contentDescription = "Обложка трека"
-            artwork.addView(this, FrameLayout.LayoutParams(-1, -1))
         }
-        val overlay = ScrollView(this).apply {
-            background = HiFi.shape(HiFi.Surface, dp(22).toFloat())
-            isFillViewport = true
-            visibility = View.GONE
-            isVerticalScrollBarEnabled = false
+        cover = fullCover
+        val artwork = object : FrameLayout(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                // Only size the cover after the weighted layout assigns the remaining height.
+                val size = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) {
+                    minOf(MeasureSpec.getSize(widthMeasureSpec), MeasureSpec.getSize(heightMeasureSpec), dp(300))
+                } else 0
+                val layout = fullCover.layoutParams
+                layout.width = size
+                layout.height = size
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
+            addView(fullCover, FrameLayout.LayoutParams(0, 0, Gravity.CENTER))
         }
-        lyricsText = text("", if (car) 23 else 19).apply {
-            gravity = Gravity.CENTER
-            setPadding(dp(13), dp(12), dp(13), dp(12))
-            setLineSpacing(dp(6).toFloat(), 1f)
-            overlay.addView(this, FrameLayout.LayoutParams(-1, -2))
-        }
-        artwork.addView(overlay, FrameLayout.LayoutParams(-1, -1))
-        lyricsPanel = overlay
-        val size = if (wide) {
-            minOf(logicalWidth() * .43f, (logicalHeight() - if (car) 132 else 72).toFloat())
-                .toInt().coerceIn(102, 310)
-        } else {
-            minOf(logicalWidth() - 48, (logicalHeight() * if (car) .48f else .49f).toInt()).coerceIn(132, 340)
-        }
-        val playerDetails = vertical()
-        val artLayout = square(size).apply {
-            gravity = Gravity.CENTER
-            if (wide) {
-                if (car && !mirrored) leftMargin = dp(18) else rightMargin = dp(18)
-            } else bottomMargin = dp(if (car) 12 else 18)
-        }
-        val detailsLayout = if (wide) LinearLayout.LayoutParams(0, -2, 1f) else margins()
-        if (wide && car && !mirrored) {
-            panel.addView(playerDetails, detailsLayout)
-            panel.addView(artwork, artLayout)
-        } else {
-            panel.addView(artwork, artLayout)
-            panel.addView(playerDetails, detailsLayout)
-        }
-        body.addView(panel)
-        val names = horizontal().apply { gravity = Gravity.CENTER_VERTICAL }
-        val titleBlock = vertical().apply {
-            details = trackTitle(size = if (car) 26 else 22, centered = !car && !wide).also(::addView)
-            performer = trackSubtitle(centered = !car && !wide).also(::addView)
-        }
-        if (!car && !wide) names.addView(View(this), square(42))
-        names.addView(titleBlock, LinearLayout.LayoutParams(0, -2, 1f))
+        playerBody.addView(artwork, LinearLayout.LayoutParams(-1, 0, 1f).apply {
+            topMargin = dp(6)
+            bottomMargin = dp(8)
+        })
+
+        val names = FrameLayout(context)
+        val titleBlock = vertical().apply { setPadding(dp(42), 0, dp(42), 0) }
+        details = trackTitle(22).apply { gravity = Gravity.CENTER }.also(titleBlock::addView)
+        performer = trackSubtitle().apply { gravity = Gravity.CENTER }.also(titleBlock::addView)
+        names.addView(titleBlock, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL))
         names.addView(iconButton(HiFiGlyph.MORE, "Действия с треком", {
-            player.state.value.track?.let { trackMenu(it, player.state.value.source, null) } ?: toast("Трек не выбран")
-        }), square(42))
-        playerDetails.addView(names)
-        if (!car) nowPlayingNext = vertical().also { playerDetails.addView(it, margins(top = 8)) }
-        seek = makeSeekBar().also { playerDetails.addView(it, LinearLayout.LayoutParams(-1, dp(32))) }
+            val state = player.state.value
+            state.track?.let { trackMenu(it, state.source, null) } ?: toast("Трек не выбран")
+        }), FrameLayout.LayoutParams(dp(38), dp(38), Gravity.RIGHT or Gravity.CENTER_VERTICAL))
+        playerBody.addView(names)
+        seek = makeSeekBar().also { playerBody.addView(it, LinearLayout.LayoutParams(-1, dp(32))) }
         val timeRow = horizontal()
         elapsed = text("0:00", 12, HiFi.Secondary).also { timeRow.addView(it, LinearLayout.LayoutParams(0, -2, 1f)) }
         remaining = text("0:00", 12, HiFi.Secondary).also(timeRow::addView)
-        playerDetails.addView(timeRow, margins(bottom = 8))
-        val controls = horizontal().apply { gravity = Gravity.CENTER }
-        val compactCar = car && wide && logicalWidth() < 560
-        val small = if (compactCar) 40 else 46
-        val dialSize = if (car && !compactCar) 86 else 64
-        controls.addView(iconButton(HiFiGlyph.DISLIKE, "Не нравится", { reactOnWave(like = false, waveOnly = false) }), square(small))
-        controls.addView(iconButton(HiFiGlyph.PREVIOUS, "Предыдущий трек", player::previous), square(small).apply { leftMargin = dp(4) })
-        dial = HiFiDial(this, ring = car && !compactCar).apply {
+        playerBody.addView(timeRow, margins(bottom = 4))
+
+        dial = HiFiDial(context, ring = false).apply {
             contentDescription = "Воспроизвести"
-            setOnClickListener {
-                if (car && player.state.value.track == null && !player.state.value.loading) active?.let(player::wave) else player.toggle()
-            }
-        }.also { controls.addView(it, square(dialSize).apply { leftMargin = dp(3); rightMargin = dp(3) }) }
-        controls.addView(iconButton(HiFiGlyph.NEXT, "Следующий трек", player::next), square(small).apply { rightMargin = dp(4) })
-        controls.addView(iconButton(HiFiGlyph.HEART, "Мне нравится", { reactOnWave(like = true, waveOnly = false) }, tint = HiFi.Accent), square(small))
-        playerDetails.addView(controls, margins(top = 4))
-        forcedLyrics = car || app.settings.getBoolean("auto_lyrics", true)
-        if (car) {
-            val tiles = horizontal()
-            val actions = listOf(
-                Triple(HiFiGlyph.WAVE, "Волна") { if (!player.isWaveSession()) active?.let(player::wave); Unit },
-                Triple(HiFiGlyph.HEART, "Любимое") { go(::liked) },
-                Triple(HiFiGlyph.QUEUE, "Плейлисты") { go(::playlists) },
-                Triple(HiFiGlyph.DOWNLOAD, "Скачанные") { go(::downloads) },
-                Triple(HiFiGlyph.MIC, "Поиск", ::voiceSearch),
-                Triple(HiFiGlyph.TUNE, "Настроить", ::tuneWave)
-            )
-            for ((glyph, label, action) in actions) {
-                tiles.addView(tile(glyph, label, HiFi.Surface, action = action),
-                    LinearLayout.LayoutParams(0, dp(53), 1f).apply { rightMargin = dp(4) })
-            }
-            body.addView(tiles, margins(top = 12))
+            setOnClickListener { player.toggle() }
         }
-        showPlayback(player.state.value)
+        likeButton = iconButton(HiFiGlyph.HEART, "Добавить в «Любимое»", ::togglePlayerFavorite)
+        downloadButton = iconButton(HiFiGlyph.DOWNLOAD, "Скачать трек", ::downloadCurrentTrack)
+        val dislike = iconButton(HiFiGlyph.DISLIKE, "Не нравится", ::dislikeCurrentTrack)
+        val previous = iconButton(HiFiGlyph.PREVIOUS, "Предыдущий трек", player::previous)
+        val next = iconButton(HiFiGlyph.NEXT, "Следующий трек", player::next)
+        val controls = horizontal().apply { gravity = Gravity.CENTER; isBaselineAligned = false }
+        listOf(
+            dislike,
+            // Reserve a second slot on the left to balance the two buttons on the right.
+            View(context),
+            previous,
+            dial,
+            next,
+            downloadButton,
+            likeButton
+        ).forEach { control ->
+            val primary = control === dial
+            controls.addView(control, LinearLayout.LayoutParams(0, dp(if (primary) 58 else 44), if (primary) 1.25f else 1f)
+                .apply {
+                    leftMargin = when (control) {
+                        dislike -> 0
+                        previous, downloadButton -> dp(14)
+                        else -> dp(2)
+                    }
+                    rightMargin = if (control === likeButton) 0 else dp(2)
+                })
+        }
+        playerBody.addView(controls, margins(bottom = 8))
+        addView(ScrollView(context).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+            addView(playerBody)
+        }, LinearLayout.LayoutParams(-1, 0, 1f))
+        nowPlayingNext = vertical().also { addView(it, margins()) }
+        playerTrack = null
+        shownNext = null
+        userSeeking = false
     }
 
     private fun makeSeekBar() = SeekBar(this).apply {
@@ -771,7 +799,7 @@ internal class LegacyActivity : Activity() {
             setColor(HiFi.Primary)
             setStroke(dp(2), HiFi.Surface)
         }
-        setPadding(dp(7), 0, dp(7), 0)
+        setPadding(dp(7), dp(13), dp(7), dp(13))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) splitTrack = false
         contentDescription = "Позиция воспроизведения"
         setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -785,7 +813,12 @@ internal class LegacyActivity : Activity() {
         val tracks = player.queueSnapshot()
         val names = listOf(if (app.settings.getBoolean("shuffle", false)) "Отключить перемешивание" else "Перемешать") +
             tracks.map { it.title ?: "Трек" }
-        options("Очередь", names) { if (it == 0) player.shuffle() else player.playQueued(it - 1) }
+        options("Очередь", names) {
+            if (it == 0) {
+                player.shuffle()
+                showUpcoming()
+            } else player.playQueued(it - 1)
+        }
     }
 
     private fun sleep() {
@@ -802,79 +835,127 @@ internal class LegacyActivity : Activity() {
 
     private fun showPlayback(state: LegacyPlaybackState) {
         val track = state.track
-        miniTitle?.updateText(track?.title ?: "Сейчас играет")
-        miniSubtitle?.updateText(track?.let(::artistNames).orEmpty())
-        if (miniPlaying != state.playing) {
-            miniPlaying = state.playing
-            miniPlay?.setImageDrawable(hifiIcon(if (state.playing) HiFiGlyph.PAUSE else HiFiGlyph.PLAY))
-            miniPlay?.contentDescription = if (state.playing) "Пауза" else "Воспроизвести"
-        }
-        if (miniTrackId != track?.idString) {
-            miniTrackId = track?.idString
-            miniCover?.let { bindCover(it, track?.coverUri, "100x100") }
-        }
         if (state.problem != null && state.problem != playbackError) toast(state.problem)
         playbackError = state.problem
-        val current = if (waveScreen && !player.isWaveSession()) null else track
-        val loading = state.loading && (!waveScreen || current != null || state.source == PlaylistSource.VIBE)
         val fraction = if (state.duration > 0) state.position.toFloat() / state.duration else 0f
-        dial?.update(state.playing && current != null, loading, if (current != null) fraction else 0f)
-        details?.updateText(current?.title ?: if (waveScreen) "Включить Мою волну" else if (loading) "Загрузка…" else "Сейчас играет")
-        performer?.updateText(
-            if (loading && current != null) "Загрузка…"
-            else listOfNotNull(current?.let(::artistNames), state.quality?.takeIf { current != null && !waveScreen })
-                .filter(String::isNotBlank).joinToString("  ·  ")
-        )
-        elapsed?.updateText(time(state.position))
-        remaining?.updateText(if (state.duration > 0) "−" + time((state.duration - state.position).coerceAtLeast(0)) else "0:00")
+        dial.update(state.playing, state.loading, fraction)
+        details.updateText(track?.title ?: if (state.loading) "Загрузка…" else "Трек не выбран")
+        performer.updateText(listOfNotNull(track?.let(::artistNames), state.quality)
+            .filter(String::isNotBlank).joinToString("  ·  "))
+        performer.visibility = if (performer.length() == 0) View.GONE else View.VISIBLE
+        elapsed.updateText(time(state.position))
+        remaining.updateText(if (state.duration > 0) "−" + time((state.duration - state.position).coerceAtLeast(0)) else "0:00")
         if (!userSeeking) {
-            seek?.let { bar ->
-                if (bar.max != state.duration) bar.max = state.duration
-                if (bar.progress != state.position) bar.progress = state.position
+            if (seek.max != state.duration) seek.max = state.duration
+            if (seek.progress != state.position) seek.progress = state.position
+        }
+        if (playerTrack?.idString != track?.idString || playerTrack?.coverUri != track?.coverUri) {
+            val trackChanged = playerTrack?.idString != track?.idString
+            playerTrack = track
+            bindCover(cover, track?.coverUri, "400x400")
+            showPlayerFavorite()
+            if (trackChanged) {
+                showPlayerDownload(false)
+                refreshPlayerDownload()
             }
         }
         showUpcoming()
-        if (cover != null && track?.idString != playerTrackId) {
-            playerTrackId = track?.idString
-            cover?.let { bindCover(it, track?.coverUri, "400x400") }
-        }
-        val output = lyricsText ?: return
-        if (track == null || !forcedLyrics) {
-            lyricsJob?.cancel()
-            output.updateText("")
-            lyricsPanel?.visibility = View.GONE
-            lyricTrackId = null
-            lyrics = null
-            return
-        }
-        if (lyricTrackId != track.idString) {
-            lyricTrackId = track.idString
-            lyrics = null
-            lyricsPanel?.visibility = View.GONE
-            lyricsJob?.cancel()
-            val account = active ?: return
-            lyricsJob = scope.launch {
-                val loaded = attempt { app.catalog(account).lyrics(track) }
-                if (lyricsText === output && lyricTrackId == track.idString) {
-                    lyrics = loaded
-                    lyricsPanel?.visibility = if (loaded == null) View.GONE else View.VISIBLE
-                    renderLyrics(output, player.state.value.position)
-                }
-            }
-        }
-        renderLyrics(output, state.position)
+        showCurrentLyrics(track, state.position)
     }
 
-    private fun renderLyrics(output: TextView, position: Int) {
-        output.updateText(when (val lyrics = lyrics) {
-            is Lyrics.Plain -> lyrics.text
-            is Lyrics.Synced -> {
-                val line = LyricsParser.currentIndex(lyrics.lines, position.toLong())
-                if (line < 0) lyrics.lines.firstOrNull()?.text.orEmpty()
-                else lyrics.lines.drop(line).take(3).joinToString("\n") { it.text }
+    private fun showPlayerFavorite() {
+        val id = player.state.value.track?.idString?.substringBefore(':')
+        val ids = active?.let { app.library(it).favoriteIds.value }.orEmpty()
+        val liked = id != null && id in ids
+        if (likeButton.isSelected == liked) return
+        likeButton.isSelected = liked
+        likeButton.setImageDrawable(if (liked) hifiIcon(HiFiGlyph.HEART_FILLED, HiFi.Accent) else hifiIcon(HiFiGlyph.HEART))
+        likeButton.contentDescription = if (liked) "Убрать из «Любимого»" else "Добавить в «Любимое»"
+    }
+
+    private fun refreshPlayerDownload() {
+        playerDownloadJob?.cancel()
+        val account = active ?: return
+        val track = player.state.value.track ?: return
+        playerDownloadJob = scope.launch {
+            val saved = withContext(Dispatchers.IO) { app.library(account).isDownloaded(track) }
+            if (active?.id == account.id && player.state.value.track?.idString == track.idString) {
+                showPlayerDownload(saved)
             }
-            null -> ""
-        })
+        }
+    }
+
+    private fun showPlayerDownload(saved: Boolean) {
+        if (downloadButton.isSelected == saved) return
+        downloadButton.isSelected = saved
+        downloadButton.setImageDrawable(hifiIcon(HiFiGlyph.DOWNLOAD, if (saved) HiFi.Accent else HiFi.Primary))
+        downloadButton.contentDescription = if (saved) "Трек скачан" else "Скачать трек"
+    }
+
+    private fun lyricsPage() {
+        currentPage = ::lyricsPage
+        frame("Текст", Section.LYRICS)
+        currentLyrics = vertical().also(body::addView)
+        val state = player.state.value
+        showCurrentLyrics(state.track, state.position)
+    }
+
+    private fun showCurrentLyrics(track: TrackDetailsDto?, position: Int) {
+        val output = currentLyrics ?: return
+        if (lyricTrackId == track?.idString && output.childCount > 0) {
+            highlightLyric(position)
+            return
+        }
+        lyricsJob?.cancel()
+        lyricTrackId = track?.idString
+        syncedLyrics = null
+        syncedLines = emptyList()
+        highlightedLine = -1
+        output.removeAllViews()
+        (body.parent as? ScrollView)?.scrollTo(0, 0)
+        val account = active
+        if (track == null || account == null) {
+            output.addView(text("Трек не выбран", 15, HiFi.Secondary))
+            return
+        }
+        output.addView(text(track.title ?: "Трек", 20).apply { setTypeface(null, Typeface.BOLD) })
+        val loading = text("Загрузка…", 15, HiFi.Secondary)
+        output.addView(loading, margins(top = 12))
+        lyricsJob = scope.launch {
+            val loaded = attempt { app.catalog(account).lyrics(track) }
+            if (currentLyrics !== output || lyricTrackId != track.idString) return@launch
+            output.removeView(loading)
+            when (loaded) {
+                is Lyrics.Plain -> output.addView(text(loaded.text, 17).apply {
+                    setLineSpacing(dp(5).toFloat(), 1f)
+                }, margins(top = 12))
+                is Lyrics.Synced -> {
+                    syncedLyrics = loaded
+                    syncedLines = loaded.lines.map { line ->
+                        text(line.text, 17, HiFi.Secondary).also { output.addView(it, margins(top = 10)) }
+                    }
+                    highlightLyric(player.state.value.position)
+                }
+                null -> output.addView(text("Текст песни недоступен", 15, HiFi.Secondary), margins(top = 12))
+            }
+        }
+    }
+
+    private fun highlightLyric(position: Int) {
+        val lyrics = syncedLyrics ?: return
+        val index = LyricsParser.currentIndex(lyrics.lines, position.toLong())
+        if (index == highlightedLine) return
+        syncedLines.getOrNull(highlightedLine)?.setTextColor(HiFi.Secondary)
+        highlightedLine = index
+        val line = syncedLines.getOrNull(index) ?: return
+        line.setTextColor(HiFi.Accent)
+        val viewport = body.parent as? ScrollView ?: return
+        val output = currentLyrics ?: return
+        viewport.post {
+            if (currentLyrics === output && syncedLines.getOrNull(highlightedLine) === line) {
+                viewport.smoothScrollTo(0, (output.top + line.top - viewport.height / 3).coerceAtLeast(0))
+            }
+        }
     }
 
     private fun TextView.updateText(value: String) {
@@ -882,49 +963,30 @@ internal class LegacyActivity : Activity() {
     }
 
     private fun showUpcoming() {
-        val holder = nowPlayingNext ?: return
-        val items = if (waveScreen && !player.isWaveSession()) emptyList() else player.upcoming(if (waveScreen) 2 else 1)
-        val ids = items.map { it.idString }
-        if (ids == shownNextIds) return
-        shownNextIds = ids
-        holder.removeAllViews()
-        if (waveScreen) {
-            val size = if (wide()) ((logicalWidth() - 300) / 3).coerceIn(62, 104) else 102
-            for ((i, track) in items.withIndex()) {
-                holder.addView(artworkCard(track, size) { player.playUpcoming(i) },
-                    LinearLayout.LayoutParams(dp(size), -2).apply { rightMargin = dp(12) })
+        val next = player.upcomingTrack()
+        if (next == shownNext && nowPlayingNext.childCount > 0) return
+        shownNext = next
+        nowPlayingNext.removeAllViews()
+        val card = if (next == null) {
+            makeRow("Далее", "Следующий трек пока неизвестен", action = null, glyph = HiFiGlyph.QUEUE).apply {
+                background = HiFi.shape(HiFi.Surface, dp(13).toFloat())
             }
         } else {
-            val next = items.firstOrNull() ?: return
-            val card = makeRow(next.title ?: "Трек", "Далее · " + artistNames(next), { player.next() },
-                artwork = artworkView(next.coverUri, 8), arrow = true)
-            card.background = HiFi.control(HiFi.Surface, dp(13).toFloat())
-            holder.addView(card)
+            val subtitle = listOf("Далее", artistNames(next)).filter(String::isNotBlank).joinToString(" · ")
+            makeRow(next.title ?: "Трек", subtitle, player::next,
+                artwork = artworkView(next.coverUri, 8, pageBound = false), arrow = true).apply {
+                background = HiFi.control(HiFi.Surface, dp(13).toFloat())
+            }
         }
+        nowPlayingNext.addView(card)
     }
 
-    private fun artworkCard(track: TrackDetailsDto, size: Int, action: () -> Unit) = vertical().apply {
-        background = HiFi.control(Color.TRANSPARENT, dp(12).toFloat())
-        isFocusable = true
-        setOnClickListener { action() }
-        addView(artworkView(track.coverUri, 13), square(size))
-        addView(text(track.title ?: "Трек", 13).apply {
-            setTypeface(null, Typeface.BOLD)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }, margins(top = 7))
-        addView(text(artistNames(track), 12, HiFi.Secondary).apply {
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }, margins(top = 3))
-    }
-
-    private fun artworkView(uri: String?, radius: Int, glyph: HiFiGlyph = HiFiGlyph.NOTE) =
+    private fun artworkView(uri: String?, radius: Int, glyph: HiFiGlyph = HiFiGlyph.NOTE, pageBound: Boolean = true) =
         HiFiArtwork(this, dp(radius).toFloat(), glyph).apply {
-            bindCover(this, uri, "200x200")
+            bindCover(this, uri, "200x200", pageBound)
         }
 
-    private fun bindCover(view: HiFiArtwork, uri: String?, dimensions: String) {
+    private fun bindCover(view: HiFiArtwork, uri: String?, dimensions: String, pageBound: Boolean = false) {
         val url = uri.toCoverUrl(dimensions)?.takeIf { it.startsWith("https://", ignoreCase = true) }
         view.tag = url
         view.setBitmap(null)
@@ -937,21 +999,9 @@ internal class LegacyActivity : Activity() {
             coverCache.put(url, bitmap)
             if (view.tag == url) view.setBitmap(bitmap)
         }
-        coverJobs.add(imageJob)
-        imageJob.invokeOnCompletion { coverJobs.remove(imageJob) }
-    }
-
-    private fun standaloneLyrics(track: TrackDetailsDto) {
-        val account = active ?: return
-        currentPage = { standaloneLyrics(track) }
-        frame(track.title ?: "Текст песни")
-        load {
-            val lines = when (val found = app.catalog(account).lyrics(track)) {
-                is Lyrics.Plain -> found.text
-                is Lyrics.Synced -> found.lines.joinToString("\n") { it.text }
-                null -> "Текст песни недоступен"
-            }
-            message(lines)
+        if (pageBound) {
+            pageCoverJobs.add(imageJob)
+            imageJob.invokeOnCompletion { pageCoverJobs.remove(imageJob) }
         }
     }
 
@@ -970,36 +1020,103 @@ internal class LegacyActivity : Activity() {
 
     private fun tuneWave() {
         val account = active ?: return
-        task {
-            val catalog = app.catalog(account)
-            val saved = catalog.waveTuning()
-            val panel = vertical().apply { setPadding(dp(18), 0, dp(18), 0) }
-            val diversity = choices(panel, "Характер", listOf("Любимое", "Незнакомое", "Популярное", "Любой"), saved.diversity.ordinal)
-            val mood = choices(panel, "Настроение", listOf("Бодрое", "Весёлое", "Спокойное", "Грустное", "Любое"), saved.mood.ordinal)
-            val language = choices(panel, "Язык", listOf("Русский", "Иностранный", "Без слов", "Любой"), saved.language.ordinal)
-            AlertDialog.Builder(this).setTitle("Моя волна").setView(panel).setNegativeButton("Отмена", null)
-                .setPositiveButton("Применить") { _, _ ->
-                    task {
-                        catalog.tuneWave(WaveTuning(WaveDiversity.entries[diversity.selectedItemPosition],
-                            WaveMood.entries[mood.selectedItemPosition], WaveLanguage.entries[language.selectedItemPosition]))
-                        player.wave(account)
-                    }
-                }.show()
+        val catalog = app.catalog(account)
+        var saved = WaveTuning()
+        var diversity: WaveDiversity? = null
+        var mood: WaveMood? = null
+        var language: WaveLanguage? = null
+        val selectDiversity = waveChoices("Характер", listOf("Любимое", "Незнакомое", "Популярное", "Любой"),
+            saved.diversity.ordinal, 2) { diversity = WaveDiversity.entries[it] }
+        val selectMood = waveChoices("Настроение", listOf("Бодрое", "Весёлое", "Спокойное", "Грустное", "Любое"),
+            saved.mood.ordinal, 3) { mood = WaveMood.entries[it] }
+        val selectLanguage = waveChoices("Язык", listOf("Русский", "Иностранный", "Без слов", "Любой"),
+            saved.language.ordinal, 2) { language = WaveLanguage.entries[it] }
+        val actions = horizontal().apply { setPadding(dp(12), dp(6), dp(12), dp(10)) }
+        lateinit var apply: Button
+        apply = button("Применить") {
+            if (waveApply?.isActive == true) return@button
+            val tuning = WaveTuning(diversity ?: saved.diversity, mood ?: saved.mood, language ?: saved.language)
+            apply.isEnabled = false
+            waveApply = task {
+                try {
+                    catalog.tuneWave(tuning)
+                    if (active?.id == account.id) toast("Настройки Волны сохранены")
+                } finally {
+                    apply.isEnabled = true
+                }
+            }
+        }
+        apply.isEnabled = false
+        apply.setTextColor(ColorStateList(arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
+            intArrayOf(HiFi.Secondary, HiFi.Primary)))
+        actions.addView(apply, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
+        actions.addView(button("Слушать волну", HiFi.AccentFill) {
+            if (waveApply?.isActive != true) player.wave(account)
+            else toast("Настройки Волны сохраняются")
+        }.withIcon(HiFiGlyph.PLAY), LinearLayout.LayoutParams(0, -2, 1.3f))
+        content.addView(actions)
+        load {
+            // If revisiting during a save, read the settings after the write finishes.
+            waveApply?.join()
+            val remote = attempt { catalog.waveTuning() }
+            if (remote == null) {
+                message("Не удалось загрузить сохранённые настройки")
+            } else {
+                saved = remote
+                if (diversity == null) selectDiversity(saved.diversity.ordinal)
+                if (mood == null) selectMood(saved.mood.ordinal)
+                if (language == null) selectLanguage(saved.language.ordinal)
+            }
+            apply.isEnabled = true
         }
     }
 
-    private fun choices(parent: LinearLayout, title: String, values: List<String>, index: Int): android.widget.Spinner {
-        parent.addView(text(title, 14))
-        return android.widget.Spinner(this).apply {
-            adapter = android.widget.ArrayAdapter(this@LegacyActivity, android.R.layout.simple_spinner_dropdown_item, values)
-            setSelection(index)
-        }.also(parent::addView)
+    private fun waveChoices(
+        title: String, values: List<String>, selected: Int, columns: Int, choose: (Int) -> Unit
+    ): (Int) -> Unit {
+        val group = settingsGroup(title)
+        val buttons = mutableListOf<Button>()
+        var current = selected
+        fun style(index: Int, selected: Boolean) {
+            buttons[index].apply {
+                isSelected = selected
+                setTextColor(if (selected) HiFi.Accent else HiFi.Primary)
+                background = HiFi.control(if (selected) HiFi.Selected else HiFi.Ground, dp(12).toFloat())
+            }
+        }
+        fun select(index: Int) {
+            style(current, false)
+            current = index
+            style(current, true)
+        }
+        values.chunked(columns).forEachIndexed { rowIndex, labels ->
+            val row = horizontal().apply { isBaselineAligned = false }
+            labels.forEachIndexed { column, label ->
+                val index = rowIndex * columns + column
+                val choice = button(label) {
+                    select(index)
+                    choose(index)
+                }.apply {
+                    textSize = 13 * scale()
+                    minHeight = dp(37)
+                    minimumHeight = dp(37)
+                    setPadding(dp(4), dp(5), dp(4), dp(5))
+                }
+                buttons.add(choice)
+                style(index, index == selected)
+                row.addView(choice, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                    setMargins(dp(2), dp(3), dp(2), dp(3))
+                })
+            }
+            group.addView(row)
+        }
+        return ::select
     }
 
     private fun settings() {
         val account = active ?: return
         currentPage = ::settings
-        frame("Настройки")
+        frame("Настройки", Section.SETTINGS)
         row(account.name, "Управление аккаунтами", HiFiGlyph.PERSON, settingsGroup("Аккаунт")) { go(::accounts) }
         val playback = settingsGroup("Воспроизведение")
         val fade = app.settings.getInt("crossfade", 0)
@@ -1010,7 +1127,6 @@ internal class LegacyActivity : Activity() {
                 settings()
             }
         }
-        check(playback, "Показывать текст вместо обложки", "auto_lyrics", true)
         check(playback, "Пропускать треки с отметкой об ИИ", "skip_ai", false)
         check(playback, "Предпочитать FLAC и MP3 320", "lossless", false)
         val downloads = settingsGroup("Загрузки")
@@ -1027,9 +1143,7 @@ internal class LegacyActivity : Activity() {
         row("Очистить кэш", "Загруженные вручную треки сохранятся", into = downloads) {
             confirm("Очистить кэш?") { task { app.library(account).clearCache(); settings() } }
         }
-        val interfaceOptions = settingsGroup("Интерфейс и режим «В авто»")
-        check(interfaceOptions, "Открывать режим «В авто»", "start_car", false)
-        check(interfaceOptions, "Руль справа", "right_wheel", false)
+        val interfaceOptions = settingsGroup("Интерфейс")
         row("Масштаб интерфейса", "${app.settings.getInt("scale_percent", 100)}%", into = interfaceOptions) {
             val sizes = listOf(85, 100, 115, 130, 150)
             options("Масштаб интерфейса", sizes.map { "$it%" }) {
@@ -1071,86 +1185,81 @@ internal class LegacyActivity : Activity() {
         })
     }
 
-    private fun frame(
-        title: String, navigation: Boolean = true, mini: Boolean = true, scroll: Boolean = true,
-        tab: Section? = null, playerHeader: Boolean = false, mirroredBackdrop: Boolean = false
-    ) {
+    private fun frame(title: String, tab: Section? = null, scroll: Boolean = true) {
         pageId++
         page?.cancel()
-        web?.let { (it.parent as? ViewGroup)?.removeView(it); it.destroy() }
-        web = null
-        coverJobs.toList().forEach(Job::cancel)
-        coverJobs.clear()
+        pageCoverJobs.toList().forEach(Job::cancel)
+        pageCoverJobs.clear()
+        stopVoiceSearch()
+        searchField = null
+        voiceStatus = null
         lyricsJob?.cancel()
-        miniTitle = null
-        miniSubtitle = null
-        miniCover = null
-        miniTrackId = null
-        miniPlay = null
-        miniPlaying = null
-        details = null
-        performer = null
-        elapsed = null
-        remaining = null
-        seek = null
-        cover = null
-        lyricsPanel = null
-        dial = null
-        waveScreen = false
-        nowPlayingNext = null
-        shownNextIds = emptyList()
-        downloadStatus = null
-        lyricsText = null
-        playerTrackId = null
+        currentLyrics = null
+        syncedLyrics = null
+        syncedLines = emptyList()
+        highlightedLine = -1
         lyricTrackId = null
-        userSeeking = false
-        lyrics = null
+        downloadStatus = null
 
         if (tab != null) section = tab
-        val wide = wide()
-        val showNav = navigation && active != null
-        root = vertical().apply { background = HiFi.backdrop(wide, mirroredBackdrop) }
-        val shell = if (wide && showNav) horizontal() else vertical()
-        if (wide && showNav) {
-            shell.addView(navigationBar(rail = true), LinearLayout.LayoutParams(dp(78), -2).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                leftMargin = dp(10)
-            })
-        }
-        val content = vertical()
-        shell.addView(content, if (wide && showNav) LinearLayout.LayoutParams(0, -1, 1f)
-            else LinearLayout.LayoutParams(-1, -1))
-        root.addView(shell, LinearLayout.LayoutParams(-1, -1))
+        if (::content.isInitialized) content.removeAllViews()
+        web?.destroy()
+        web = null
+        if (renderedScale != scale()) buildShell()
+        navigation.visibility = if (active == null) View.GONE else View.VISIBLE
+        Section.entries.forEach { destinations.getChildAt(it.ordinal).isSelected = it == section }
+
         val header = horizontal().apply {
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(if (playerHeader) 48 else 64)
-            setPadding(dp(16), 0, dp(12), 0)
+            minimumHeight = dp(54)
+            setPadding(dp(12), 0, dp(12), 0)
         }
         if (history.isNotEmpty()) header.addView(
-            iconButton(if (playerHeader) HiFiGlyph.DOWN else HiFiGlyph.BACK, "Назад", ::onBackPressed),
-            square(42).apply { rightMargin = dp(10) }
+            iconButton(HiFiGlyph.BACK, "Назад", ::onBackPressed),
+            square(38).apply { rightMargin = dp(8) }
         )
-        header.addView(text(title, if (playerHeader) 14 else 29, if (playerHeader) HiFi.Secondary else HiFi.Primary).apply {
+        header.addView(text(title, 24).apply {
             setTypeface(null, Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }, LinearLayout.LayoutParams(0, -2, 1f))
-        headerTools = horizontal()
-        header.addView(headerTools)
         content.addView(header)
-        body = vertical().apply { setPadding(dp(16), dp(4), dp(16), dp(12)) }
-        if (scroll) {
-            val viewport = ScrollView(this).apply {
-                isFillViewport = true
-                isVerticalScrollBarEnabled = false
-                addView(body)
-            }
-            content.addView(viewport, LinearLayout.LayoutParams(-1, 0, 1f))
-        } else {
-            content.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
+        body = vertical().apply { setPadding(dp(12), dp(4), dp(12), dp(10)) }
+        val viewport = if (scroll) ScrollView(this).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+            addView(body)
+        } else body
+        content.addView(viewport, LinearLayout.LayoutParams(-1, 0, 1f))
+    }
+
+    private fun buildShell() {
+        renderedScale = scale()
+        root = horizontal().apply {
+            background = HiFi.backdrop()
+            isBaselineAligned = false
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
         }
-        if (showNav && mini) content.addView(miniPlayer(), footerMargin())
-        if (showNav && !wide) content.addView(navigationBar(rail = false), footerMargin())
+        destinations = vertical().apply {
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            for (target in Section.entries) {
+                addView(navigationItem(target), LinearLayout.LayoutParams(-1, dp(45)))
+            }
+        }
+        navigation = ScrollView(this).apply {
+            background = HiFi.shape(HiFi.Surface, 0f)
+            isVerticalScrollBarEnabled = false
+            addView(destinations)
+        }
+        content = vertical().apply { isFocusableInTouchMode = true }
+        val left = horizontal().apply {
+            isBaselineAligned = false
+            setBackgroundColor(HiFi.Ground)
+            addView(navigation, LinearLayout.LayoutParams(dp(79), -1))
+            addView(content, LinearLayout.LayoutParams(0, -1, 1f))
+        }
+        root.addView(left, LinearLayout.LayoutParams(0, -1, 1f))
+        root.addView(playbackPanel(), LinearLayout.LayoutParams(0, -1, 1f))
         if (Build.VERSION.SDK_INT >= 20) {
             root.setOnApplyWindowInsetsListener { view, insets ->
                 @Suppress("DEPRECATION")
@@ -1160,63 +1269,50 @@ internal class LegacyActivity : Activity() {
             }
         }
         setContentView(root)
+        content.requestFocus()
         if (Build.VERSION.SDK_INT >= 20) root.requestApplyInsets()
-        if (miniTitle != null) showPlayback(player.state.value)
+        showPlayback(player.state.value)
     }
 
-    private fun headerButton(glyph: HiFiGlyph, description: String, action: () -> Unit) {
-        headerTools.addView(iconButton(glyph, description, action), square(42).apply { leftMargin = dp(6) })
-    }
-
-    private fun navigationBar(rail: Boolean) = (if (rail) vertical() else horizontal()).apply {
-        background = HiFi.shape(HiFi.Surface, dp(29).toFloat(), HiFi.Line)
-        setPadding(dp(4), dp(4), dp(4), dp(4))
-        val destinations = listOf(
-            Triple(Section.WAVE, HiFiGlyph.WAVE, "Волна"), Triple(Section.SEARCH, HiFiGlyph.SEARCH, "Поиск"),
-            Triple(Section.MUSIC, HiFiGlyph.LIBRARY, "Музыка"), Triple(Section.CAR, HiFiGlyph.CAR, "В авто")
-        )
-        for ((target, glyph, label) in destinations) {
-            val selected = target == section
-            val nav = tile(glyph, label, if (selected) HiFi.Selected else Color.TRANSPARENT,
-                if (selected) HiFi.Accent else HiFi.Secondary, radius = 23) {
-                when (target) {
-                    Section.WAVE -> top { home(false) }
-                    Section.SEARCH -> top { search() }
-                    Section.MUSIC -> top(::music)
-                    Section.CAR -> if (section != Section.CAR) go { nowPlaying(true) }
-                }
+    private fun navigationItem(target: Section) = vertical().apply {
+        val selected = intArrayOf(android.R.attr.state_selected)
+        val radius = dp(13).toFloat()
+        gravity = Gravity.CENTER
+        background = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), HiFi.shape(HiFi.Raised, radius))
+            addState(intArrayOf(android.R.attr.state_focused), HiFi.shape(HiFi.Selected, radius, HiFi.Accent))
+            addState(selected, HiFi.shape(HiFi.Selected, radius))
+            addState(intArrayOf(), HiFi.shape(Color.TRANSPARENT, radius))
+        }
+        contentDescription = target.label
+        isFocusable = true
+        setOnClickListener {
+            when (target) {
+                Section.WAVE -> top(::home)
+                Section.LYRICS -> top(::lyricsPage)
+                Section.DOWNLOADS -> top(::downloads)
+                Section.PLAYLISTS -> top(::playlists)
+                Section.LIKED -> top(::liked)
+                Section.SEARCH -> top { search() }
+                Section.SETTINGS -> top(::settings)
             }
-            nav.isSelected = selected
-            addView(nav, if (rail) LinearLayout.LayoutParams(-1, dp(55))
-                else LinearLayout.LayoutParams(0, dp(53), 1f))
         }
-    }
-
-    private fun miniPlayer() = horizontal().apply {
-        gravity = Gravity.CENTER_VERTICAL
-        minimumHeight = dp(55)
-        background = HiFi.shape(HiFi.Surface, dp(20).toFloat(), HiFi.Line)
-        setPadding(dp(6), dp(4), dp(4), dp(4))
-        val openPlayer = { go { nowPlaying(false) } }
-        val track = horizontal().apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setOnClickListener { openPlayer() }
-            isFocusable = true
-            background = HiFi.control(Color.TRANSPARENT, dp(12).toFloat())
-        }
-        miniCover = HiFiArtwork(this@LegacyActivity, dp(11).toFloat()).also { track.addView(it, square(42)) }
-        val names = vertical().apply { setPadding(dp(10), 0, dp(6), 0) }
-        miniTitle = text("Сейчас играет", 15).apply {
-            setTypeface(null, Typeface.BOLD)
+        addView(ImageView(context).apply {
+            isDuplicateParentStateEnabled = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            setImageDrawable(StateListDrawable().apply {
+                addState(selected, hifiIcon(target.glyph, HiFi.Accent))
+                addState(intArrayOf(), hifiIcon(target.glyph, HiFi.Secondary))
+            })
+        }, square(18))
+        addView(text(target.label, 11).apply {
+            isDuplicateParentStateEnabled = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            setTextColor(ColorStateList(arrayOf(selected, intArrayOf()), intArrayOf(HiFi.Accent, HiFi.Secondary)))
+            gravity = Gravity.CENTER
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-        }.also(names::addView)
-        miniSubtitle = text("", 12, HiFi.Secondary).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
-            .also(names::addView)
-        track.addView(names, LinearLayout.LayoutParams(0, -2, 1f))
-        addView(track, LinearLayout.LayoutParams(0, -2, 1f))
-        miniPlay = iconButton(HiFiGlyph.PLAY, "Воспроизвести", player::toggle, HiFi.Selected).also { addView(it, square(44)) }
-        addView(iconButton(HiFiGlyph.NEXT, "Следующий трек", player::next, Color.TRANSPARENT), square(44))
+        }, margins(top = 3))
     }
 
     private fun load(block: suspend () -> Unit) {
@@ -1304,16 +1400,10 @@ internal class LegacyActivity : Activity() {
     private fun time(ms: Int) = String.format(Locale.ROOT, "%d:%02d", ms / 60_000, ms / 1000 % 60)
     private fun scale() = app.settings.getInt("scale_percent", 100) / 100f
     private fun dp(value: Int) = (value * resources.displayMetrics.density * scale() + 0.5f).toInt()
-    private fun logicalWidth() = (resources.configuration.screenWidthDp / scale()).toInt()
-    private fun logicalHeight() = (resources.configuration.screenHeightDp / scale()).toInt()
-    private fun wide() = logicalWidth() >= 500 && resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     private fun square(size: Int) = LinearLayout.LayoutParams(dp(size), dp(size))
     private fun margins(top: Int = 0, bottom: Int = 0) = LinearLayout.LayoutParams(-1, -2).apply {
         topMargin = dp(top)
         bottomMargin = dp(bottom)
-    }
-    private fun footerMargin() = LinearLayout.LayoutParams(-1, -2).apply {
-        setMargins(dp(10), dp(4), dp(10), dp(7))
     }
     private fun vertical() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
     private fun horizontal() = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -1324,18 +1414,16 @@ internal class LegacyActivity : Activity() {
         includeFontPadding = false
     }
 
-    private fun trackTitle(size: Int, centered: Boolean) = text("", size).apply {
+    private fun trackTitle(size: Int) = text("", size).apply {
         setTypeface(null, Typeface.BOLD)
         maxLines = 2
         ellipsize = TextUtils.TruncateAt.END
-        if (centered) gravity = Gravity.CENTER
     }
 
-    private fun trackSubtitle(centered: Boolean) = text("", 14, HiFi.Secondary).apply {
+    private fun trackSubtitle() = text("", 14, HiFi.Secondary).apply {
         setPadding(0, dp(5), 0, 0)
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
-        if (centered) gravity = Gravity.CENTER
     }
 
     private fun sectionTitle(label: String) = text(label.uppercase(Locale.getDefault()), 12, HiFi.Secondary).apply {
@@ -1378,27 +1466,6 @@ internal class LegacyActivity : Activity() {
         setOnClickListener { action() }
     }
 
-    private fun tile(
-        glyph: HiFiGlyph, label: String, backgroundColor: Int, tint: Int = HiFi.Primary, radius: Int = 14, action: () -> Unit
-    ) = vertical().apply {
-        gravity = Gravity.CENTER
-        background = HiFi.control(backgroundColor, dp(radius).toFloat())
-        contentDescription = label
-        isFocusable = true
-        setOnClickListener { action() }
-        addView(ImageView(this@LegacyActivity).apply {
-            setImageDrawable(hifiIcon(glyph, tint))
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        }, square(21))
-        addView(text(label, 10, tint).apply {
-            gravity = Gravity.CENTER
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(2), dp(4), dp(2), 0)
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        }, margins())
-    }
-
     private fun largeButton(label: String, action: () -> Unit) = largeButton(label, HiFi.Surface, action)
 
     private fun largeButton(label: String, tone: Int, action: () -> Unit) {
@@ -1417,11 +1484,10 @@ internal class LegacyActivity : Activity() {
     }
 
     private fun makeRow(
-        title: String, subtitle: String?, action: () -> Unit, glyph: HiFiGlyph? = null, artwork: View? = null,
+        title: String, subtitle: String?, action: (() -> Unit)?, glyph: HiFiGlyph? = null, artwork: View? = null,
         arrow: Boolean = false
     ): LinearLayout = horizontal().apply {
-        isClickable = true
-        isFocusable = true
+        isFocusable = action != null
         minimumHeight = dp(57)
         gravity = Gravity.CENTER_VERTICAL
         background = HiFi.control(Color.TRANSPARENT, dp(13).toFloat())
@@ -1441,12 +1507,12 @@ internal class LegacyActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
             setTypeface(null, Typeface.BOLD)
         })
-        if (!subtitle.isNullOrBlank()) names.addView(trackSubtitle(centered = false).apply { text = subtitle })
+        if (!subtitle.isNullOrBlank()) names.addView(trackSubtitle().apply { text = subtitle })
         addView(names, LinearLayout.LayoutParams(0, -2, 1f))
         if (arrow) addView(ImageView(this@LegacyActivity).apply {
             setImageDrawable(hifiIcon(HiFiGlyph.FORWARD, HiFi.Secondary))
         }, square(18))
-        setOnClickListener { action() }
+        if (action != null) setOnClickListener { action() }
     }
 
     private companion object {

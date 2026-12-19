@@ -13,6 +13,7 @@ import com.korenskoy.yandexmusic.data.repository.PlaylistDiff
 import com.korenskoy.yandexmusic.domain.model.WaveTuning
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.PairSerializer
@@ -44,9 +45,21 @@ internal class LegacyCatalog(
     suspend fun album(id: String) = api.getAlbumWithTracks(id).result
 
     suspend fun liked(): List<TrackDetailsDto> = library.refresh("liked", ListSerializer(TrackDetailsDto.serializer())) {
-        val rows = api.getLikedTracks(account.id).result?.allTracks.orEmpty()
+        val rows = favoriteRows(richTracks = true)
         val missing = metadata(rows.filter { it.track == null }.map { it.idString })
         rows.mapNotNull { it.track ?: missing[it.idString.substringBefore(':')] }
+    }
+
+    suspend fun refreshFavoriteIds() {
+        favoriteRows(richTracks = false)
+    }
+
+    private suspend fun favoriteRows(richTracks: Boolean) = library.favoriteUpdates.withLock {
+        library.restoreFavoriteIds()
+        val response = api.getLikedTracks(account.id, richTracks)
+        val rows = response.result?.allTracks ?: throw IOException("Не удалось загрузить любимые треки")
+        library.saveFavoriteIds(rows.map { it.idString.substringBefore(':') }.filter(String::isNotBlank).toSet())
+        rows
     }
 
     suspend fun playlists(): List<UserPlaylistDto> = library.refresh("playlists", ListSerializer(UserPlaylistDto.serializer())) {
@@ -72,8 +85,12 @@ internal class LegacyCatalog(
             api.getTracksMetadata(it).result.orEmpty()
         }.associateBy { it.idString.substringBefore(':') }
 
-    suspend fun like(track: TrackDetailsDto, value: Boolean) {
-        if (value) api.likeTrack(account.id, track.idString) else api.unlikeTrack(account.id, track.idString)
+    suspend fun like(track: TrackDetailsDto, value: Boolean) = library.favoriteUpdates.withLock {
+        val ids = library.restoreFavoriteIds()
+        val response = if (value) api.likeTrack(account.id, track.idString) else api.unlikeTrack(account.id, track.idString)
+        response.error?.let { throw IOException(it.message) }
+        val id = track.idString.substringBefore(':')
+        library.saveFavoriteIds(if (value) ids + id else ids - id)
     }
 
     suspend fun dislike(track: TrackDetailsDto, value: Boolean) {

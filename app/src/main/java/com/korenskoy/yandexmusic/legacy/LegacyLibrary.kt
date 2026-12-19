@@ -11,12 +11,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.SetSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import okhttp3.Request
@@ -51,6 +55,13 @@ internal class LegacyLibrary(
     private val metadata = ListSerializer(LegacyRecording.serializer())
     private val historySerializer = ListSerializer(String.serializer())
     private val json: Json = transport.json
+    private val favoriteFile = File(root, "favorite-ids.json")
+    private val favoriteFormat = SetSerializer(String.serializer())
+    private val mutableFavoriteIds = MutableStateFlow<Set<String>?>(null)
+    val favoriteIds = mutableFavoriteIds.asStateFlow()
+    val favoriteUpdates = Mutex()
+    private val mutableDownloadChanges = MutableStateFlow(0)
+    val downloadChanges = mutableDownloadChanges.asStateFlow()
 
     enum class Group { PLAYBACK, WAVE, DOWNLOADS }
 
@@ -65,7 +76,12 @@ internal class LegacyLibrary(
     fun saved(track: TrackDetailsDto): LegacyRecording? =
         sequenceOf(offline, wave, temporary).firstNotNullOfOrNull { dir -> record(dir, sidecar(dir, track)) }
 
-    fun deleteDownload(track: TrackDetailsDto) = remove(offline, track)
+    fun isDownloaded(track: TrackDetailsDto) = record(offline, sidecar(offline, track)) != null
+
+    suspend fun deleteDownload(track: TrackDetailsDto) = transfers.getValue(Group.DOWNLOADS).withLock {
+        remove(offline, track)
+        mutableDownloadChanges.update { it + 1 }
+    }
 
     suspend fun clearCache() = withContext(Dispatchers.IO) {
         transfers.getValue(Group.WAVE).withLock {
@@ -103,6 +119,7 @@ internal class LegacyLibrary(
             }
             if (group == Group.WAVE) trim(wave, waveLimit, recording)
             if (group == Group.PLAYBACK) trim(temporary, 160L * 1024 * 1024, recording)
+            if (group == Group.DOWNLOADS) mutableDownloadChanges.update { it + 1 }
             recording
         }
     }
@@ -216,8 +233,28 @@ internal class LegacyLibrary(
         json.encodeToString(historySerializer, (listOf(query) + history().filterNot { it.equals(query, true) }).take(20))
     )
 
+    suspend fun restoreFavoriteIds(): Set<String> {
+        mutableFavoriteIds.value?.let { return it }
+        val saved = withContext(Dispatchers.IO) {
+            read(favoriteFile) { json.decodeFromString(favoriteFormat, it) }
+                ?: read(catalogFile("liked")) {
+                    json.decodeFromString(ListSerializer(TrackDetailsDto.serializer()), it)
+                        .map { track -> track.idString.substringBefore(':') }.toSet()
+                }
+        }.orEmpty()
+        mutableFavoriteIds.value = saved
+        return saved
+    }
+
+    suspend fun saveFavoriteIds(ids: Set<String>) {
+        mutableFavoriteIds.value = ids
+        withContext(Dispatchers.IO) { runCatching { write(favoriteFile, json.encodeToString(favoriteFormat, ids)) } }
+    }
+
+    private fun catalogFile(name: String) = File(root, "catalog/" + digest(name) + ".json")
+
     suspend fun <T> refresh(name: String, serializer: KSerializer<T>, fetch: suspend () -> T): T {
-        val file = File(root, "catalog/" + digest(name) + ".json")
+        val file = catalogFile(name)
         val fresh = try {
             fetch()
         } catch (cancelled: CancellationException) {
