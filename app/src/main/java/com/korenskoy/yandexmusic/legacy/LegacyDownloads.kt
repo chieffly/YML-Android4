@@ -31,11 +31,12 @@ internal data class LegacyDownloadProgress(
 internal class LegacyDownloads(private val app: LegacyApp) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var job: Job? = null
+    private var clearing = false
     private val mutableProgress = MutableStateFlow(LegacyDownloadProgress())
     val progress = mutableProgress.asStateFlow()
 
     fun start(account: LegacyAccount, tracks: List<TrackDetailsDto>): Boolean {
-        if (job?.isActive == true || tracks.isEmpty()) return false
+        if (clearing || job?.isCompleted == false || tracks.isEmpty()) return false
         mutableProgress.value = LegacyDownloadProgress(total = tracks.size, running = true)
         LegacyDownloadService.start(app)
         job = scope.launch {
@@ -57,6 +58,16 @@ internal class LegacyDownloads(private val app: LegacyApp) {
             }
         }
         return true
+    }
+
+    suspend fun clear(account: LegacyAccount) {
+        check(!clearing && job?.isCompleted != false) { "Дождитесь завершения скачивания или удаления треков" }
+        clearing = true
+        try {
+            app.library(account).clearDownloads()
+        } finally {
+            clearing = false
+        }
     }
 
     fun stop() { job?.cancel() }

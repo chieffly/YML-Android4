@@ -24,6 +24,7 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.text.format.Formatter
 import android.view.ContextThemeWrapper
 import android.view.Gravity
 import android.view.View
@@ -769,7 +770,7 @@ internal class LegacyActivity : Activity() {
 
     private fun saveTracks(account: LegacyAccount, tracks: List<TrackDetailsDto>) {
         if (app.downloads.start(account, tracks)) toast("Загрузка началась")
-        else toast("Уже выполняется загрузка")
+        else toast("Дождитесь завершения скачивания или удаления треков")
     }
 
     private fun downloadCurrentTrack() {
@@ -1566,6 +1567,14 @@ internal class LegacyActivity : Activity() {
         check(playback, "Пропускать треки с отметкой об ИИ", "skip_ai", false)
         check(playback, "Предпочитать FLAC и MP3 320", "lossless", false)
         val downloads = settingsGroup("Загрузки")
+        val library = app.library(account)
+        val freeSpace = messageView("Свободное место на устройстве…").also(downloads::addView)
+        page = scope.launch {
+            library.downloadChanges.collect {
+                val bytes = withContext(Dispatchers.IO) { app.filesDir.usableSpace }
+                freeSpace.text = "На устройстве свободно ${Formatter.formatFileSize(this@LegacyActivity, bytes)}"
+            }
+        }
         check(downloads, "Офлайн-кэш Моей волны", "offline_wave", true)
         check(downloads, "Автоскачивание «Мне нравится»", "download_liked", false)
         val cache = app.settings.getInt("wave_mb", 512)
@@ -1576,8 +1585,18 @@ internal class LegacyActivity : Activity() {
                 settings()
             }
         }
-        row("Очистить кэш", "Загруженные вручную треки сохранятся", into = downloads) {
-            confirm("Очистить кэш?") { task { app.library(account).clearCache(); settings() } }
+        row("Очистить кэш", "Кэш Моей волны и плеера", into = downloads) {
+            confirm("Удалить офлайн-кэш Моей волны и временные файлы плеера?", "Очистить") {
+                task { library.clearCache(); settings() }
+            }
+        }
+        row("Удалить скачанные треки", "Ручные и автоматические загрузки", into = downloads) {
+            confirm("Удалить все скачанные треки этого аккаунта?", "Удалить") {
+                task {
+                    app.downloads.clear(account)
+                    toast("Скачанные треки удалены")
+                }
+            }
         }
         val interfaceOptions = settingsGroup("Интерфейс")
         row("Масштаб интерфейса", "${app.settings.getInt("scale_percent", 100)}%", into = interfaceOptions) {
@@ -1932,9 +1951,9 @@ internal class LegacyActivity : Activity() {
             .show()
     }
 
-    private fun confirm(title: String, action: () -> Unit) {
+    private fun confirm(title: String, positiveLabel: String = "OK", action: () -> Unit) {
         AlertDialog.Builder(this).setMessage(title).setNegativeButton("Отмена", null)
-            .setPositiveButton("OK") { _, _ -> action() }.show()
+            .setPositiveButton(positiveLabel) { _, _ -> action() }.show()
     }
 
     private fun crashReports() {

@@ -147,6 +147,21 @@ internal class LegacyLibrary(
         mutableDownloadChanges.update { it + 1 }
     }
 
+    suspend fun clearDownloads() = withContext(Dispatchers.IO) {
+        transfers.getValue(Group.DOWNLOADS).withLock {
+            if (!offline.exists()) return@withLock
+            val files = offline.listFiles() ?: throw IOException("Не удалось открыть папку загрузок")
+            try {
+                // Keep metadata for any tracks whose audio could not be deleted.
+                for (file in files.sortedBy { it.extension == "json" }) {
+                    if (!file.delete() && file.exists()) throw IOException("Не удалось удалить все скачанные треки")
+                }
+            } finally {
+                mutableDownloadChanges.update { it + 1 }
+            }
+        }
+    }
+
     suspend fun clearCache() = withContext(Dispatchers.IO) {
         transfers.getValue(Group.WAVE).withLock {
             wave.listFiles()?.forEach { it.delete() }
