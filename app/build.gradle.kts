@@ -17,7 +17,7 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "YandexMusicLite.OzoBro"
+        applicationId = "YandexMusic.Coolray"
         minSdk = 18
         targetSdk = 36
         versionCode = providers.gradleProperty("ymlVersionCode").get().toInt()

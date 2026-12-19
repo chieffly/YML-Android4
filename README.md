@@ -1,6 +1,6 @@
-# YML Android 4
+# YML Авто
 
-Лёгкий клиент Яндекс Музыки для головного устройства дорестайлингового **Geely Coolray** на **Android 4.3 (API 18)**.
+Лёгкий клиент Яндекс Музыки для штатной магнитолы дорестайлингового **Geely Coolray** с **Android 4.3 (API 18)**.
 
 Форк [Ozo-bro/YML](https://github.com/Ozo-bro/YML), основанного на [Yandex Music Lite](https://github.com/KorenskoyR/YandexMusicLite) от KorenskoyR.
 
@@ -14,26 +14,22 @@
 - Кроссфейд и синхронизированные тексты песен.
 - Интерфейс на Android Views и воспроизведение через системный MediaPlayer.
 
-## Установка
+## Скриншоты
 
-Скачайте APK из артефактов сборки этого форка или соберите его локально. На головном устройстве приложение называется «YML Авто». [Сборки GitHub Actions](https://github.com/chieffly/YML-Android4/actions/workflows/build.yml)
+Демонстрационные данные на эмуляторе Coolray (2), 1920 × 640.
 
-Обновления устанавливаются вручную из APK этого форка.
+### Моя волна
 
-## Сборка
+![Настройки Моей волны и плеер](docs/assets/screenshots/my-wave.png)
 
-Для локальной сборки нужны JDK 17 или новее и Android SDK 36. Запустите задачу `:app:assembleDebug` в Android Studio или через Gradle Wrapper в Bash.
+### Настройки
 
-```bash
-bash ./gradlew :app:assembleDebug
-```
+![Настройки аккаунта и воспроизведения](docs/assets/screenshots/settings.png)
 
-Готовый APK находится в `app/build/outputs/apk/debug/app-debug.apk` и рассчитан на Android 4.3 и выше.
+### Любимое
 
-GitHub Actions сохраняет release APK как артефакт сборки. Первая подписанная сборка каждой версии из ветки `main` также публикует релиз. Для подписи используются секреты `KEYSTORE_BASE64` и `KEYSTORE_PASSWORD`.
+![Любимые треки и плеер](docs/assets/screenshots/favorites.png)
 
-Версия APK задаётся в `gradle.properties`. При выпуске новой версии увеличивайте `ymlVersionCode`.
+## Дисклеймер
 
-Лицензия приведена в файле [LICENSE](LICENSE).
-
-Все права на товарные знаки и аудиоматериалы принадлежат их правообладателям.
+Делал проект для себя и своей магнитолы. Выложил как есть, без гарантий работы, поддержки и обновлений.
