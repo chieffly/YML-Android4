@@ -96,6 +96,8 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
 
     val canShuffle get() = PlaybackQueue.shuffleApplies(source) && waveFallback == null
     val shuffleEnabled get() = app.settings.getBoolean("shuffle", false)
+    var volumePercent = app.settings.getInt("player_volume_percent", 100).coerceIn(0, 100)
+        private set
 
     private data class Fade(val slot: Slot, val start: Int, val duration: Int)
 
@@ -112,6 +114,7 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
         val prepared = CompletableDeferred<Boolean>()
         var ready = false
         var buffering = false
+        var fadeGain = 1f
         var hasPlayed = false
             private set
 
@@ -138,6 +141,21 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
     }
 
     fun queueSnapshot() = queue.toList()
+
+    fun setPlayerVolume(percent: Int) {
+        val level = percent.coerceIn(0, 100)
+        if (volumePercent == level) return
+        volumePercent = level
+        app.settings.edit().putInt("player_volume_percent", level).apply()
+        current?.takeIf { it.ready }?.let { applyVolume(it) }
+        crossfade?.slot?.takeIf { it.ready }?.let { applyVolume(it) }
+    }
+
+    private fun applyVolume(slot: Slot, fadeGain: Float = slot.fadeGain) {
+        slot.fadeGain = fadeGain
+        val gain = volumePercent / 100f * fadeGain
+        slot.player.setVolume(gain, gain)
+    }
 
     suspend fun restoreSession(selected: LegacyAccount) {
         if (account != null) return
@@ -424,6 +442,7 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
             media.setDataSource(location)
             media.setOnPreparedListener {
                 if (request != generation) return@setOnPreparedListener
+                applyVolume(slot)
                 slot.ready = true
                 slot.prepared.complete(true)
                 val resumePosition = resume.coerceIn(0, duration(slot))
@@ -621,6 +640,7 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
             return
         }
         val slot = candidate.slot
+        applyVolume(slot, 1f)
         if (!playing(slot) && startWhenReady && focus() && !attemptStart(slot)) return
         if (candidate === waveNext) waveNext = null else waveReserve = null
         current?.close()
@@ -716,7 +736,7 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
             next = null
             crossfade = null
             index = ready.index
-            ready.player.setVolume(1f, 1f)
+            applyVolume(ready, 1f)
             if (!playing(ready) && focus()) ready.start()
             started(ready)
             return
@@ -745,7 +765,7 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
             val remaining = duration(slot) - position
             if (crossfade == null && remaining in 1..fadeMs) {
                 crossfade = Fade(upcoming, position, remaining)
-                upcoming.player.setVolume(0f, 0f)
+                applyVolume(upcoming, 0f)
                 if (isWave()) {
                     if (!attemptStart(upcoming)) return
                 } else upcoming.start()
@@ -755,8 +775,8 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
                 val ratio = ((position - fade.start).toDouble() / fade.duration).coerceIn(0.0, 1.0)
                 val old = cos(ratio * PI / 2).let { (it * it).toFloat() }
                 val new = sin(ratio * PI / 2).let { (it * it).toFloat() }
-                slot.player.setVolume(old, old)
-                upcoming.player.setVolume(new, new)
+                applyVolume(slot, old)
+                applyVolume(upcoming, new)
             }
         }
         publish()
@@ -782,7 +802,7 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
 
     private fun clearFade() {
         crossfade = null
-        current?.takeIf { it.ready }?.player?.setVolume(1f, 1f)
+        current?.takeIf { it.ready }?.let { applyVolume(it, 1f) }
     }
 
     private fun publish() {

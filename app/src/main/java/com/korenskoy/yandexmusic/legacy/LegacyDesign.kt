@@ -50,7 +50,8 @@ internal enum class HiFiGlyph(val resource: Int) {
     HEART(R.drawable.hifi_heart), HEART_FILLED(R.drawable.hifi_heart_filled),
     DISLIKE(R.drawable.hifi_dislike), DOWNLOAD(R.drawable.hifi_download),
     MIC(R.drawable.hifi_mic), NOTE(R.drawable.hifi_note), PERSON(R.drawable.hifi_person),
-    SHUFFLE(R.drawable.hifi_shuffle), LYRICS(R.drawable.hifi_lyrics)
+    SHUFFLE(R.drawable.hifi_shuffle), LYRICS(R.drawable.hifi_lyrics),
+    VOLUME(android.R.drawable.ic_lock_silent_mode_off)
 }
 
 @Suppress("DEPRECATION")

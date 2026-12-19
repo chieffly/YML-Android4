@@ -10,6 +10,13 @@
         <item name="android:minHeight">4dp</item>
         <item name="android:maxHeight">4dp</item>
     </style>
+    <style name="Theme.Yml.VolumeSlider" parent="Theme.Yml">
+        <item name="android:seekBarStyle">@style/Widget.Yml.VolumeSeekBar</item>
+    </style>
+    <style name="Widget.Yml.VolumeSeekBar" parent="Widget.Yml.SeekBar">
+        <item name="android:minHeight">12dp</item>
+        <item name="android:maxHeight">12dp</item>
+    </style>
     <style name="YmlContentScrollbar">
         <item name="android:scrollbars">vertical</item>
         <item name="android:scrollbarStyle">insideOverlay</item>

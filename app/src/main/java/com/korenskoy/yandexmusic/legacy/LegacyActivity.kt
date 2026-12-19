@@ -13,6 +13,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.StateListDrawable
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -23,6 +24,7 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.view.ContextThemeWrapper
 import android.view.Gravity
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -33,6 +35,7 @@ import android.webkit.WebResourceResponse
 import android.widget.AbsListView
 import android.widget.BaseAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -92,8 +95,8 @@ internal class LegacyActivity : Activity() {
     private var web: WebView? = null
 
     private lateinit var root: LinearLayout
-    private lateinit var navigation: ScrollView
-    private lateinit var destinations: LinearLayout
+    private lateinit var navigation: LinearLayout
+    private lateinit var navigationItems: Map<Section, View>
     private lateinit var content: LinearLayout
     private lateinit var body: LinearLayout
     private var renderedScale = 0f
@@ -105,7 +108,8 @@ internal class LegacyActivity : Activity() {
         PLAYLISTS("Плейлисты", HiFiGlyph.QUEUE),
         LIKED("Любимое", HiFiGlyph.HEART),
         SEARCH("Поиск", HiFiGlyph.SEARCH),
-        SETTINGS("Настройки", HiFiGlyph.SETTINGS)
+        SETTINGS("Настройки", HiFiGlyph.SETTINGS),
+        VOLUME("Громкость", HiFiGlyph.VOLUME)
     }
 
     private var section = Section.WAVE
@@ -146,7 +150,7 @@ internal class LegacyActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        volumeControlStream = android.media.AudioManager.STREAM_MUSIC
+        volumeControlStream = AudioManager.STREAM_MUSIC
         frame("YML Авто")
         message("Загрузка…")
         task {
@@ -1172,26 +1176,31 @@ internal class LegacyActivity : Activity() {
         userSeeking = false
     }
 
-    private fun makeSeekBar() = SeekBar(this).apply {
+    private fun styledSeekBar(
+        bar: SeekBar = SeekBar(this), thumbSize: Int = 13, color: Int = HiFi.Primary
+    ) = bar.apply {
         val track = LayerDrawable(
             arrayOf(
                 HiFi.shape(HiFi.Line, dp(3).toFloat()),
-                ClipDrawable(HiFi.shape(HiFi.Primary, dp(3).toFloat()), Gravity.LEFT, ClipDrawable.HORIZONTAL)
+                ClipDrawable(HiFi.shape(color, dp(3).toFloat()), Gravity.LEFT, ClipDrawable.HORIZONTAL)
             )
         )
         track.setId(0, android.R.id.background)
         track.setId(1, android.R.id.progress)
         progressDrawable = track
         thumb = object : android.graphics.drawable.GradientDrawable() {
-            override fun getIntrinsicWidth() = dp(13)
-            override fun getIntrinsicHeight() = dp(13)
+            override fun getIntrinsicWidth() = dp(thumbSize)
+            override fun getIntrinsicHeight() = dp(thumbSize)
         }.apply {
             shape = android.graphics.drawable.GradientDrawable.OVAL
-            setColor(HiFi.Primary)
+            setColor(color)
             setStroke(dp(2), HiFi.Surface)
         }
         setPadding(dp(7), dp(13), dp(7), dp(13))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) splitTrack = false
+    }
+
+    private fun makeSeekBar() = styledSeekBar().apply {
         contentDescription = "Позиция воспроизведения"
         setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onStartTrackingTouch(bar: SeekBar) {
@@ -1582,6 +1591,118 @@ internal class LegacyActivity : Activity() {
         row("Журнал сбоев", into = system) { go(::crashReports) }
     }
 
+    private fun volumeSettings() {
+        currentPage = ::volumeSettings
+        frame("Громкость", Section.VOLUME, scroll = false)
+        val audio = getSystemService(AUDIO_SERVICE) as AudioManager
+        val stream = AudioManager.STREAM_MUSIC
+        val group = vertical().apply {
+            background = HiFi.shape(HiFi.Surface, dp(18).toFloat(), HiFi.Line)
+            setPadding(dp(7), dp(6), dp(7), dp(6))
+        }
+        body.addView(group, LinearLayout.LayoutParams(-1, 0, 1f))
+        val source = text("", 17)
+        val level = text("", 24).apply { setTypeface(null, Typeface.BOLD) }
+        group.addView(horizontal().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(7), dp(6), dp(7), 0)
+            addView(source, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(level)
+        })
+        val slider = styledSeekBar(
+            SeekBar(ContextThemeWrapper(this, R.style.Theme_Yml_VolumeSlider)),
+            thumbSize = 28, color = HiFi.Accent
+        ).apply {
+            rotation = -90f
+            setPadding(dp(16), 0, dp(16), 0)
+        }
+        val sliderFrame = object : FrameLayout(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                // The native SeekBar is rotated, so its horizontal axis spans the panel height.
+                slider.layoutParams.width = MeasureSpec.getSize(heightMeasureSpec)
+                slider.layoutParams.height = MeasureSpec.getSize(widthMeasureSpec)
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
+            addView(slider, FrameLayout.LayoutParams(0, 0, Gravity.CENTER))
+        }
+        group.addView(sliderFrame, LinearLayout.LayoutParams(dp(84), 0, 1f).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+        })
+        val system = CheckBox(this).apply {
+            text = "Управлять громкостью Android"
+            textSize = 15 * scale()
+            setTextColor(HiFi.Primary)
+            minHeight = dp(48)
+            isChecked = app.settings.getBoolean("volume_control_system", false)
+        }
+        group.addView(system)
+
+        var dragging = false
+        var systemMin = 0
+        var systemMax = 0
+        val systemFixed = Build.VERSION.SDK_INT >= 21 && audio.isVolumeFixed
+
+        fun showLevel(progress: Int) {
+            val label = if (slider.isEnabled) "${(progress * 100 + slider.max / 2) / slider.max}%" else "Недоступно"
+            if (level.text != label) level.text = label
+        }
+
+        fun readLevel() {
+            slider.progress = if (system.isChecked) audio.getStreamVolume(stream) - systemMin else player.volumePercent
+            showLevel(slider.progress)
+        }
+
+        fun updateMode() {
+            page?.cancel()
+            page = null
+            val useSystem = system.isChecked
+            if (useSystem) {
+                systemMin = if (Build.VERSION.SDK_INT >= 28) audio.getStreamMinVolume(stream) else 0
+                systemMax = audio.getStreamMaxVolume(stream)
+            }
+            source.text = if (useSystem) "Система" else "Плеер"
+            slider.contentDescription = if (useSystem) "Громкость мультимедиа Android" else "Громкость плеера"
+            slider.max = if (useSystem) (systemMax - systemMin).coerceAtLeast(1) else 100
+            slider.isEnabled = !useSystem || (!systemFixed && systemMax > systemMin)
+            readLevel()
+            if (useSystem && slider.isEnabled) {
+                page = scope.launch {
+                    while (true) {
+                        delay(350)
+                        if (!dragging && slider.windowVisibility == View.VISIBLE) readLevel()
+                    }
+                }
+            }
+        }
+
+        slider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onStartTrackingTouch(bar: SeekBar) { dragging = true }
+            override fun onStopTrackingTouch(bar: SeekBar) { dragging = false }
+
+            override fun onProgressChanged(bar: SeekBar, value: Int, user: Boolean) {
+                if (!user || !bar.isEnabled) return
+                if (system.isChecked) {
+                    try {
+                        audio.setStreamVolume(stream, systemMin + value, 0)
+                    } catch (_: SecurityException) {
+                        readLevel()
+                        toast("Android заблокировал изменение громкости")
+                        return
+                    }
+                } else {
+                    player.setPlayerVolume(value)
+                }
+                showLevel(value)
+            }
+        })
+        system.setOnCheckedChangeListener { _, checked ->
+            app.settings.edit().putBoolean("volume_control_system", checked).apply()
+            updateMode()
+        }
+        updateMode()
+    }
+
     private fun settingsGroup(label: String): LinearLayout {
         body.addView(sectionTitle(label))
         return vertical().apply {
@@ -1643,7 +1764,7 @@ internal class LegacyActivity : Activity() {
         web = null
         if (renderedScale != scale()) buildShell()
         navigation.visibility = if (active == null) View.GONE else View.VISIBLE
-        Section.entries.forEach { destinations.getChildAt(it.ordinal).isSelected = it == section }
+        navigationItems.forEach { (target, item) -> item.isSelected = target == section }
 
         val header = horizontal().apply {
             gravity = Gravity.CENTER_VERTICAL
@@ -1683,16 +1804,24 @@ internal class LegacyActivity : Activity() {
             isBaselineAligned = false
             layoutDirection = View.LAYOUT_DIRECTION_LTR
         }
-        destinations = vertical().apply {
-            setPadding(dp(4), dp(4), dp(4), dp(4))
-            for (target in Section.entries) {
-                addView(navigationItem(target), LinearLayout.LayoutParams(-1, dp(45)))
+        navigationItems = Section.entries.associateWith(::navigationItem)
+        val footer = listOf(Section.SETTINGS, Section.VOLUME)
+        val destinations = vertical().apply {
+            setPadding(0, dp(4), 0, 0)
+            for (target in Section.entries - footer.toSet()) {
+                addView(navigationItems.getValue(target), LinearLayout.LayoutParams(-1, dp(45)))
             }
         }
-        navigation = ScrollView(this).apply {
+        navigation = vertical().apply {
             background = HiFi.shape(HiFi.Surface, 0f)
-            isVerticalScrollBarEnabled = false
-            addView(destinations)
+            setPadding(dp(4), 0, dp(4), dp(4))
+            addView(ScrollView(context).apply {
+                isVerticalScrollBarEnabled = false
+                addView(destinations)
+            }, LinearLayout.LayoutParams(-1, 0, 1f))
+            for (target in footer) {
+                addView(navigationItems.getValue(target), LinearLayout.LayoutParams(-1, dp(45)))
+            }
         }
         content = vertical().apply { isFocusableInTouchMode = true }
         val left = horizontal().apply {
@@ -1740,6 +1869,7 @@ internal class LegacyActivity : Activity() {
                 Section.LIKED -> top(::liked)
                 Section.SEARCH -> top { search() }
                 Section.SETTINGS -> top(::settings)
+                Section.VOLUME -> top(::volumeSettings)
             }
         }
         addView(ImageView(context).apply {
