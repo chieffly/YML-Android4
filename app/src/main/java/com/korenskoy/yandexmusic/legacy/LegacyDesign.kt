@@ -20,6 +20,7 @@ internal object HiFi {
     val Raised = Color.rgb(38, 48, 65)
     val Selected = Color.rgb(43, 61, 87)
     val Line = Color.rgb(49, 57, 72)
+    val BufferedLine = Color.rgb(82, 91, 106)
     val Primary = Color.rgb(247, 249, 253)
     val Secondary = Color.rgb(170, 182, 202)
     val Accent = Color.rgb(92, 161, 255)

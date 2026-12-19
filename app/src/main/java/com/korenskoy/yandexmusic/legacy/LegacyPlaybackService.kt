@@ -55,7 +55,7 @@ internal class LegacyPlaybackService : Service() {
         }
         scope.launch {
             player.state.collect { now ->
-                val summary = now.copy(position = 0)
+                val summary = now.copy(position = 0, bufferedPercent = 0)
                 if (summary != last) {
                     last = summary
                     updateRemote(now)

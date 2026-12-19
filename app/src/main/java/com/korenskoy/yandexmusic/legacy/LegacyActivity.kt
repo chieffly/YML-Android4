@@ -1199,16 +1199,18 @@ internal class LegacyActivity : Activity() {
     }
 
     private fun styledSeekBar(
-        bar: SeekBar = SeekBar(this), thumbSize: Int = 13, color: Int = HiFi.Primary
+        bar: SeekBar = SeekBar(this), thumbSize: Int = 13, color: Int = HiFi.Primary, showBuffer: Boolean = false
     ) = bar.apply {
-        val track = LayerDrawable(
-            arrayOf(
-                HiFi.shape(HiFi.Line, dp(3).toFloat()),
-                ClipDrawable(HiFi.shape(color, dp(3).toFloat()), Gravity.LEFT, ClipDrawable.HORIZONTAL)
-            )
-        )
+        val radius = dp(3).toFloat()
+        val layers = buildList {
+            add(HiFi.shape(HiFi.Line, radius))
+            if (showBuffer) add(ClipDrawable(HiFi.shape(HiFi.BufferedLine, radius), Gravity.LEFT, ClipDrawable.HORIZONTAL))
+            add(ClipDrawable(HiFi.shape(color, radius), Gravity.LEFT, ClipDrawable.HORIZONTAL))
+        }
+        val track = LayerDrawable(layers.toTypedArray())
         track.setId(0, android.R.id.background)
-        track.setId(1, android.R.id.progress)
+        if (showBuffer) track.setId(1, android.R.id.secondaryProgress)
+        track.setId(layers.lastIndex, android.R.id.progress)
         progressDrawable = track
         thumb = object : android.graphics.drawable.GradientDrawable() {
             override fun getIntrinsicWidth() = dp(thumbSize)
@@ -1222,7 +1224,7 @@ internal class LegacyActivity : Activity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) splitTrack = false
     }
 
-    private fun makeSeekBar() = styledSeekBar().apply {
+    private fun makeSeekBar() = styledSeekBar(showBuffer = true).apply {
         contentDescription = "Позиция воспроизведения"
         setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onStartTrackingTouch(bar: SeekBar) {
@@ -1269,6 +1271,9 @@ internal class LegacyActivity : Activity() {
             if (seek.max != state.duration) seek.max = state.duration
             if (seek.progress != state.position) seek.progress = state.position
         }
+        // The drawable can show a percentage before the decoder knows the track duration.
+        val bufferLayer = (seek.progressDrawable as LayerDrawable).findDrawableByLayerId(android.R.id.secondaryProgress)
+        bufferLayer.level = state.bufferedPercent * 100
         if (playerTrack?.idString != track?.idString || playerTrack?.coverUri != track?.coverUri) {
             val trackChanged = playerTrack?.idString != track?.idString
             playerTrack = track

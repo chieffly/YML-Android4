@@ -176,6 +176,8 @@ internal class LegacyLibrary(
 
     suspend fun acquire(
         track: TrackDetailsDto, group: Group, waveLimit: Long, codec: String? = null,
+        onPartial: ((LegacyPartialAudio) -> Boolean)? = null,
+        onDownloadProgress: (suspend (Int) -> Unit)? = null,
         resolve: suspend () -> LegacyStream
     ): LegacyRecording = withContext(Dispatchers.IO) {
         transfers.getValue(group).withLock {
@@ -193,7 +195,9 @@ internal class LegacyLibrary(
                 val stream = resolve()
                 val name = digest(track.idString) + "." + stream.codec
                 val downloaded = LegacyRecording(track, stream.codec, stream.bitrate, name)
-                writeAudio(destination, downloaded) { part -> download(stream, part) }
+                writeAudio(destination, downloaded) { part ->
+                    download(stream, part, downloaded, onPartial, onDownloadProgress)
+                }
                 downloaded
             }
             if (previous != null && previous.file != recording.file) media(destination, previous).delete()
@@ -244,33 +248,60 @@ internal class LegacyLibrary(
         }
     }
 
-    private suspend fun download(stream: LegacyStream, part: File) {
+    private suspend fun download(
+        stream: LegacyStream, part: File, recording: LegacyRecording, onPartial: ((LegacyPartialAudio) -> Boolean)?,
+        onDownloadProgress: (suspend (Int) -> Unit)?
+    ) {
         val job = currentCoroutineContext()
         var last: IOException? = null
+        var offeredPartial = false
         for (url in stream.urls) {
             job.ensureActive()
+            onDownloadProgress?.invoke(0)
             try {
                 val request = Request.Builder().url(transport.httpsUrl(url)).header("Accept-Encoding", "identity").build()
                 transport.files.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) throw IOException("Аудио: HTTP ${response.code()}")
+                    if (!response.isSuccessful || response.code() == 206) throw IOException("Аудио: HTTP ${response.code()}")
                     val body = response.body() ?: throw IOException("Пустой аудиопоток")
                     val input = body.byteStream()
                     val audio = if (stream.key == null) input else EncrawDecryptor.wrapInputStream(input, stream.key)
+                    val expected = body.contentLength()
                     audio.use { source ->
-                        part.outputStream().buffered().use { output ->
-                            val buffer = ByteArray(32 * 1024)
-                            var length = 0L
-                            while (true) {
-                                job.ensureActive()
-                                val count = source.read(buffer)
-                                if (count < 0) break
-                                length += count
-                                if (length > MAX_TRACK_BYTES) throw IOException("Аудиофайл слишком большой")
-                                output.write(buffer, 0, count)
+                        if (expected > MAX_TRACK_BYTES) throw IOException("Аудиофайл слишком большой")
+                        var partial: LegacyPartialAudio? = null
+                        var complete = false
+                        try {
+                            part.outputStream().use { output ->
+                                if (onPartial != null && !offeredPartial && expected > 0) {
+                                    val growing = LegacyPartialAudio(recording, stream, part, expected)
+                                    offeredPartial = onPartial(growing)
+                                    if (offeredPartial) partial = growing else growing.close()
+                                }
+                                val buffer = ByteArray(32 * 1024)
+                                var length = 0L
+                                var reportedPercent = 0
+                                while (true) {
+                                    job.ensureActive()
+                                    val count = source.read(buffer)
+                                    if (count < 0) break
+                                    length += count
+                                    if (length > MAX_TRACK_BYTES) throw IOException("Аудиофайл слишком большой")
+                                    if (expected >= 0 && length > expected) throw IOException("Неверный размер аудиофайла")
+                                    output.write(buffer, 0, count)
+                                    partial?.publish(length)
+                                    if (onDownloadProgress != null && expected > 0) {
+                                        val percent = (length * 100 / expected).toInt()
+                                        if (percent != reportedPercent) {
+                                            reportedPercent = percent
+                                            onDownloadProgress(percent)
+                                        }
+                                    }
+                                }
+                                if (expected >= 0 && length != expected) throw IOException("Аудиофайл загружен не полностью")
                             }
-                            if (body.contentLength() >= 0 && length != body.contentLength()) {
-                                throw IOException("Аудиофайл загружен не полностью")
-                            }
+                            complete = true
+                        } finally {
+                            if (!complete) partial?.fail()
                         }
                     }
                 }
