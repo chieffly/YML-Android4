@@ -1460,7 +1460,16 @@ internal class LegacyActivity : Activity() {
     }
 
     private fun artwork(url: String): Bitmap? {
-        val request = Request.Builder().url(app.transport.httpsUrl(url)).build()
+        val sourceUrl = app.transport.httpsUrl(url)
+        // The music CDN rejects the legacy TLS handshake. The same image paths work on the avatars CDN.
+        val requestUrl = if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.KITKAT &&
+            sourceUrl.host() == "music-avatars.music.yandex.net"
+        ) {
+            sourceUrl.newBuilder().host("avatars.mds.yandex.net").build()
+        } else {
+            sourceUrl
+        }
+        val request = Request.Builder().url(requestUrl).build()
         return app.transport.files.newCall(request).execute().use { response ->
             val input = response.body()?.source() ?: return@use null
             if (!response.isSuccessful || input.request(512L * 1024 + 1)) return@use null
