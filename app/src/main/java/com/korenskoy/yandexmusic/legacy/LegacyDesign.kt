@@ -45,11 +45,12 @@ internal enum class HiFiGlyph(val resource: Int) {
     WAVE(R.drawable.hifi_wave), SEARCH(R.drawable.hifi_search), PLAY(R.drawable.hifi_play), PAUSE(R.drawable.hifi_pause),
     NEXT(R.drawable.hifi_next), PREVIOUS(R.drawable.hifi_previous), BACK(R.drawable.hifi_back),
     FORWARD(R.drawable.hifi_forward), MORE(R.drawable.hifi_more),
+    ADD(R.drawable.hifi_add), REFRESH(R.drawable.hifi_refresh),
     QUEUE(R.drawable.hifi_queue), SETTINGS(R.drawable.hifi_settings), TUNE(R.drawable.hifi_tune),
     HEART(R.drawable.hifi_heart), HEART_FILLED(R.drawable.hifi_heart_filled),
     DISLIKE(R.drawable.hifi_dislike), DOWNLOAD(R.drawable.hifi_download),
     MIC(R.drawable.hifi_mic), NOTE(R.drawable.hifi_note), PERSON(R.drawable.hifi_person),
-    TIMER(R.drawable.hifi_timer), SHUFFLE(R.drawable.hifi_shuffle), LYRICS(R.drawable.hifi_lyrics)
+    SHUFFLE(R.drawable.hifi_shuffle), LYRICS(R.drawable.hifi_lyrics)
 }
 
 @Suppress("DEPRECATION")

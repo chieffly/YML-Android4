@@ -10,4 +10,11 @@
         <item name="android:minHeight">4dp</item>
         <item name="android:maxHeight">4dp</item>
     </style>
+    <style name="YmlContentScrollbar">
+        <item name="android:scrollbars">vertical</item>
+        <item name="android:scrollbarStyle">insideOverlay</item>
+        <item name="android:scrollbarSize">3dp</item>
+        <item name="android:scrollbarThumbVertical">@drawable/hifi_scroll_thumb</item>
+        <item name="android:fadeScrollbars">false</item>
+    </style>
 </resources>

@@ -263,6 +263,28 @@ data class ArtistBriefDto(
 )
 
 @Serializable
+data class ArtistTracksDto(
+    @SerialName("tracks") val tracks: List<TrackDetailsDto> = emptyList(),
+    @SerialName("pager") val pager: ArtistPagerDto? = null
+)
+
+@Serializable
+data class ArtistAlbumsDto(
+    @SerialName("albums") val albums: List<AlbumDto> = emptyList(),
+    @SerialName("pager") val pager: ArtistPagerDto? = null
+)
+
+@Serializable
+data class ArtistPagerDto(
+    @SerialName("page") val page: Int,
+    @SerialName("perPage") val perPage: Int,
+    @SerialName("total") val total: Int
+) {
+    val hasNext: Boolean
+        get() = (page + 1L) * perPage < total
+}
+
+@Serializable
 data class TracksResponseDto(
     @SerialName("library") val library: LibraryDto? = null,
     @SerialName("tracks") val directTracks: List<LibraryTrackDto> = emptyList(),
@@ -312,25 +334,25 @@ data class DownloadInfoResponseDto(
 
 @Serializable
 data class SearchResponseDto(
-    @SerialName("tracks") val tracks: SearchTracksResultDto? = null,
-    @SerialName("artists") val artists: SearchArtistsResultDto? = null,
-    @SerialName("albums") val albums: SearchAlbumsResultDto? = null
-)
+    @SerialName("tracks") val tracks: SearchResultDto<TrackDetailsDto>? = null,
+    @SerialName("artists") val artists: SearchResultDto<ArtistDto>? = null,
+    @SerialName("albums") val albums: SearchResultDto<AlbumDto>? = null
+) {
+    fun hasNext(page: Int): Boolean = listOfNotNull(tracks, artists, albums).any { it.hasNext(page) }
+}
 
 @Serializable
-data class SearchArtistsResultDto(
-    @SerialName("results") val results: List<ArtistDto> = emptyList()
-)
-
-@Serializable
-data class SearchAlbumsResultDto(
-    @SerialName("results") val results: List<AlbumDto> = emptyList()
-)
-
-@Serializable
-data class SearchTracksResultDto(
-    @SerialName("results") val results: List<TrackDetailsDto> = emptyList()
-)
+data class SearchResultDto<T>(
+    @SerialName("results") val results: List<T> = emptyList(),
+    @SerialName("perPage") val perPage: Int? = null,
+    @SerialName("total") val total: Int? = null
+) {
+    fun hasNext(page: Int): Boolean = if (perPage != null && perPage > 0 && total != null) {
+        (page + 1L) * perPage < total
+    } else {
+        results.isNotEmpty()
+    }
+}
 
 @Serializable
 data class RotorStationTracksResponseDto(

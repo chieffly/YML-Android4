@@ -41,7 +41,12 @@ internal class LegacyCatalog(
     private val api = transport.api(account.token)
 
     suspend fun search(term: String, page: Int = 0) = api.search(term, page = page).result
-    suspend fun artist(id: String) = api.getArtistBriefInfo(id).result
+    suspend fun artistTracks(id: String, page: Int) =
+        api.getArtistTracks(id, page).result ?: throw IOException("Не удалось загрузить треки исполнителя")
+
+    suspend fun artistAlbums(id: String, page: Int) =
+        api.getArtistAlbums(id, page).result ?: throw IOException("Не удалось загрузить альбомы исполнителя")
+
     suspend fun album(id: String) = api.getAlbumWithTracks(id).result
 
     suspend fun liked(): List<TrackDetailsDto> = library.refresh("liked", ListSerializer(TrackDetailsDto.serializer())) {

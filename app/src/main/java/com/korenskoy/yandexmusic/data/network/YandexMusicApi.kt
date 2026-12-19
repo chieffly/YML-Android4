@@ -1,6 +1,8 @@
 package com.korenskoy.yandexmusic.data.network
 
 import com.korenskoy.yandexmusic.data.dto.AccountStatusResponseDto
+import com.korenskoy.yandexmusic.data.dto.ArtistAlbumsDto
+import com.korenskoy.yandexmusic.data.dto.ArtistTracksDto
 import com.korenskoy.yandexmusic.data.dto.DownloadInfoResponseDto
 import com.korenskoy.yandexmusic.data.dto.ResponseWrapper
 import com.korenskoy.yandexmusic.data.dto.SearchResponseDto
@@ -8,6 +10,7 @@ import com.korenskoy.yandexmusic.data.dto.TrackDetailsDto
 import com.korenskoy.yandexmusic.data.dto.TracksResponseDto
 import retrofit2.http.GET
 import retrofit2.http.Path
+import retrofit2.http.Query
 
 interface YandexMusicApi {
 
@@ -151,6 +154,21 @@ interface YandexMusicApi {
     suspend fun getArtistBriefInfo(
         @Path("artistId") artistId: String
     ): ResponseWrapper<com.korenskoy.yandexmusic.data.dto.ArtistBriefDto>
+
+    @GET("artists/{artistId}/tracks")
+    suspend fun getArtistTracks(
+        @Path("artistId") artistId: String,
+        @Query("page") page: Int,
+        @Query("page-size") pageSize: Int = 20
+    ): ResponseWrapper<ArtistTracksDto>
+
+    @GET("artists/{artistId}/direct-albums")
+    suspend fun getArtistAlbums(
+        @Path("artistId") artistId: String,
+        @Query("page") page: Int,
+        @Query("page-size") pageSize: Int = 20,
+        @Query("sort-by") sortBy: String = "year"
+    ): ResponseWrapper<ArtistAlbumsDto>
 
     @GET("albums/{albumId}/with-tracks")
     suspend fun getAlbumWithTracks(

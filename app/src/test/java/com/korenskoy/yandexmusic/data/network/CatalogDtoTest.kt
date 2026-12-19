@@ -1,15 +1,19 @@
 package com.korenskoy.yandexmusic.data.network
 
 import com.korenskoy.yandexmusic.data.dto.AlbumDto
+import com.korenskoy.yandexmusic.data.dto.ArtistAlbumsDto
 import com.korenskoy.yandexmusic.data.dto.ArtistBriefDto
+import com.korenskoy.yandexmusic.data.dto.ArtistTracksDto
 import com.korenskoy.yandexmusic.data.dto.ResponseWrapper
 import com.korenskoy.yandexmusic.data.dto.SearchResponseDto
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Response shapes of `artists/{id}/brief-info`, `albums/{id}/with-tracks` and `search`. */
+/** Response shapes for artist, album and search endpoints. */
 class CatalogDtoTest {
 
     // Same settings as NetworkModule.provideJson
@@ -35,6 +39,28 @@ class CatalogDtoTest {
     }
 
     @Test
+    fun artistTrackPageUsesServerPagination() {
+        val body = """{"result":{
+            "tracks":[{"id":"21","title":"Track on the second page"}],
+            "pager":{"page":1,"perPage":20,"total":53}
+        }}"""
+        val result = json.decodeFromString<ResponseWrapper<ArtistTracksDto>>(body).result!!
+        assertEquals("21", result.tracks.single().idString)
+        assertTrue(result.pager!!.hasNext)
+    }
+
+    @Test
+    fun artistAlbumPageStopsAtTheLastPage() {
+        val body = """{"result":{
+            "albums":[{"id":22,"title":"Last album","year":1988}],
+            "pager":{"page":1,"perPage":20,"total":40}
+        }}"""
+        val result = json.decodeFromString<ResponseWrapper<ArtistAlbumsDto>>(body).result!!
+        assertEquals("22", result.albums.single().idString)
+        assertFalse(result.pager!!.hasNext)
+    }
+
+    @Test
     fun albumWithTracksFlattensDiscs() {
         val body = """{"result":{"id":2,"title":"Двойной","year":2001,"trackCount":3,
             "artists":[{"id":7,"name":"Исполнитель"}],
@@ -56,5 +82,17 @@ class CatalogDtoTest {
         assertEquals("5", result.artists?.results?.get(0)?.idString)
         assertNull("id 0 is not a real artist", result.artists?.results?.get(1)?.idString)
         assertEquals("9", result.albums?.results?.single()?.idString)
+    }
+
+    @Test
+    fun searchContinuesUntilEveryResultGroupEnds() {
+        val body = """{"result":{
+            "tracks":{"perPage":20,"total":47,"results":[{"id":"41","title":"Track"}]},
+            "artists":{"perPage":5,"total":5,"results":[]},
+            "albums":{"perPage":5,"total":9,"results":[]}
+        }}"""
+        val result = json.decodeFromString<ResponseWrapper<SearchResponseDto>>(body).result!!
+        assertTrue(result.hasNext(1))
+        assertFalse(result.hasNext(2))
     }
 }

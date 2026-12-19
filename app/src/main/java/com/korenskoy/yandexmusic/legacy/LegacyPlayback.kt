@@ -93,8 +93,9 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
     private var announcedFallback: WaveFallback? = null
     private var waveAnchor: String? = null
     private var lastSave = 0L
-    private var timer = 0L
-    private var stopAtEnd = false
+
+    val canShuffle get() = PlaybackQueue.shuffleApplies(source) && waveFallback == null
+    val shuffleEnabled get() = app.settings.getBoolean("shuffle", false)
 
     private data class Fade(val slot: Slot, val start: Int, val duration: Int)
 
@@ -181,7 +182,7 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
         failedWaveFiles.clear()
         playedWaveDownloads.clear()
         original = tracks
-        val shuffle = PlaybackQueue.shuffleApplies(source) && app.settings.getBoolean("shuffle", false)
+        val shuffle = canShuffle && shuffleEnabled
         queue = if (shuffle) PlaybackQueue.shuffledAround(tracks, start) else tracks
         launchTrack(if (shuffle) 0 else start)
     }
@@ -221,9 +222,10 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
     }
 
     fun shuffle() {
-        val enabled = !app.settings.getBoolean("shuffle", false)
+        if (!canShuffle) return
+        val enabled = !shuffleEnabled
         app.settings.edit().putBoolean("shuffle", enabled).apply()
-        if (!PlaybackQueue.shuffleApplies(source) || index !in queue.indices) return
+        if (index !in queue.indices) return
         val selected = queue[index]
         queue = if (enabled) {
             original = queue
@@ -300,11 +302,6 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
 
     fun resume() {
         if (current?.let(::playing) != true) toggle()
-    }
-
-    fun sleep(minutes: Int?, atEnd: Boolean = false) {
-        timer = minutes?.let { SystemClock.elapsedRealtime() + it * 60_000L } ?: 0L
-        stopAtEnd = atEnd
     }
 
     fun stop() {
@@ -699,11 +696,6 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
         if (waitingForWave || index !in queue.indices && loading?.isActive == true) return
         val previous = current
         if (completed) publish()
-        if (completed && stopAtEnd) {
-            stopAtEnd = false
-            pause()
-            return
-        }
         if (source == PlaylistSource.VIBE && previous != null) {
             val elapsed = position(previous)
             scope.launch { app.catalog(selected).feedback(if (completed) "trackFinished" else "skip", previous.track, elapsed) }
@@ -740,12 +732,7 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
     private fun tick() {
         val slot = current?.takeIf { it.ready } ?: return
         val now = SystemClock.elapsedRealtime()
-        if (startWhenReady && timer != 0L && now >= timer) {
-            timer = 0L
-            pause()
-            return
-        }
-        if (source == PlaylistSource.VIBE && slot.buffering && startWhenReady && !stopAtEnd &&
+        if (source == PlaylistSource.VIBE && slot.buffering && startWhenReady &&
             position(slot) > 0 && waveReserve?.slot?.ready == true) {
             advanceWave(preferReserve = true)
             return
@@ -753,7 +740,7 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
         if (!playing(slot)) return
         val fadeMs = app.settings.getInt("crossfade", 0) * 1000
         val upcoming = crossfade?.slot ?: next?.takeIf { it.ready } ?: readyWaveCandidate()?.slot
-        if (!stopAtEnd && fadeMs > 0 && upcoming != null) {
+        if (fadeMs > 0 && upcoming != null) {
             val position = position(slot)
             val remaining = duration(slot) - position
             if (crossfade == null && remaining in 1..fadeMs) {

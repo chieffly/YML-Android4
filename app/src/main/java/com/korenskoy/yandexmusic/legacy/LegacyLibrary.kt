@@ -286,8 +286,10 @@ internal class LegacyLibrary(
         File(root, "session.json"), json.encodeToString(LegacySession.serializer(), session)
     )
 
+    @Synchronized
     fun history(): List<String> = read(File(root, "history.json")) { json.decodeFromString(historySerializer, it) }.orEmpty()
 
+    @Synchronized
     fun rememberSearch(query: String) = write(
         File(root, "history.json"),
         json.encodeToString(historySerializer, (listOf(query) + history().filterNot { it.equals(query, true) }).take(20))
