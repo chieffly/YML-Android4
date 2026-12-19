@@ -697,22 +697,22 @@ internal class LegacyActivity : Activity() {
         val account = active ?: return
         currentPage = ::liked
         val more = iconButton(HiFiGlyph.MORE, "Действия с любимыми треками").apply { visibility = View.GONE }
-        frame("Любимое", Section.LIKED, scroll = false, headerAction = more)
-        load {
-            val tracks = app.catalog(account).liked()
-            if (tracks.isNotEmpty()) {
-                more.setOnClickListener { anchor ->
-                    PopupMenu(this, anchor).apply {
-                        menu.add("Скачать все").setOnMenuItemClickListener {
-                            saveTracks(account, tracks)
-                            true
-                        }
-                        show()
+        val refresh = catalogRefreshStatus()
+        frame("Любимое", Section.LIKED, scroll = false, headerAction = more, headerStatus = refresh)
+        loadCatalogList(app.catalog(account).liked(), refresh, "Треков нет", play = { tracks ->
+            player.play(account, tracks, 0, PlaylistSource.LIBRARY)
+        }) { tracks ->
+            more.visibility = if (tracks.isEmpty()) View.GONE else View.VISIBLE
+            more.setOnClickListener { anchor ->
+                PopupMenu(this, anchor).apply {
+                    menu.add("Скачать все").setOnMenuItemClickListener {
+                        saveTracks(account, tracks)
+                        true
                     }
+                    show()
                 }
-                more.visibility = View.VISIBLE
             }
-            showTracks(account, tracks, PlaylistSource.LIBRARY)
+            trackRows(account, tracks, PlaylistSource.LIBRARY)
         }
     }
 
@@ -722,15 +722,15 @@ internal class LegacyActivity : Activity() {
         val create = iconButton(HiFiGlyph.ADD, "Создать плейлист", {
             input("Название плейлиста") { title -> task { app.catalog(account).createPlaylist(title); playlists() } }
         })
-        frame("Плейлисты", Section.PLAYLISTS, scroll = false, headerAction = create)
-        load {
-            val lists = app.catalog(account).playlists()
-            if (lists.isEmpty()) return@load message("Плейлистов пока нет")
-            showMusicList(lists.map { list ->
+        val refresh = catalogRefreshStatus()
+        frame("Плейлисты", Section.PLAYLISTS, scroll = false, headerAction = create, headerStatus = refresh)
+        loadCatalogList(app.catalog(account).playlists(), refresh, "Плейлистов пока нет") { lists ->
+            lists.map { list ->
                 MusicItem.Row(
                     list.title ?: "Плейлист", russianTrackCount(list.trackCount), MusicRowType.LINK,
+                    key = list.key,
                     open = { go { playlist(list) } })
-            })
+            }
         }
     }
 
@@ -738,14 +738,15 @@ internal class LegacyActivity : Activity() {
         val account = active ?: return
         currentPage = { playlist(list) }
         val more = iconButton(HiFiGlyph.MORE, "Действия с плейлистом").apply { visibility = View.GONE }
-        frame(list.title ?: "Плейлист", scroll = false, headerAction = more)
-        load {
-            val (fresh, tracks) = app.catalog(account).playlist(list)
-            if (tracks.isNotEmpty() || !fresh.isLikedByUser) {
-                more.setOnClickListener { playlistMenu(it, account, fresh, tracks) }
-                more.visibility = View.VISIBLE
-            }
-            showTracks(account, tracks, PlaylistSource.PLAYLIST, fresh)
+        val refresh = catalogRefreshStatus()
+        val title = frame(list.title ?: "Плейлист", scroll = false, headerAction = more, headerStatus = refresh)
+        loadCatalogList(app.catalog(account).playlist(list), refresh, "Треков нет", play = { (_, tracks) ->
+            player.play(account, tracks, 0, PlaylistSource.PLAYLIST)
+        }) { (details, tracks) ->
+            title?.text = details.title ?: list.title ?: "Плейлист"
+            more.visibility = if (tracks.isEmpty() && details.isLikedByUser) View.GONE else View.VISIBLE
+            more.setOnClickListener { playlistMenu(it, account, details, tracks) }
+            trackRows(account, tracks, PlaylistSource.PLAYLIST, details)
         }
     }
 
@@ -807,7 +808,7 @@ internal class LegacyActivity : Activity() {
     private fun downloadLikedIfEnabled(account: LegacyAccount) {
         if (!app.settings.getBoolean("download_liked", false)) return
         task {
-            val liked = app.catalog(account).liked()
+            val liked = app.catalog(account).liked().latest()
             val known =
                 withContext(Dispatchers.IO) { app.library(account).downloads().map { it.track.idString }.toSet() }
             val pending = liked.filterNot { it.idString in known }
@@ -842,7 +843,8 @@ internal class LegacyActivity : Activity() {
         val track = tracks[index]
         MusicItem.Row(
             track.title ?: "Трек", artistNames(track), MusicRowType.TRACK, coverUri = track.coverUri,
-            open = { player.play(account, tracks.toList(), index, source) }, menu = { trackMenu(track, source, list) })
+            open = { player.play(account, tracks.toList(), index, source) }, menu = { trackMenu(track, source, list) },
+            key = track.idString)
     }
 
     private fun artistRow(artist: ArtistDto, highlight: Boolean = false) =
@@ -865,6 +867,75 @@ internal class LegacyActivity : Activity() {
         list.adapter = MusicListAdapter(items)
         container.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
         return list
+    }
+
+    private fun catalogRefreshStatus() = text("Обновление…", 13, HiFi.Secondary).apply {
+        visibility = View.INVISIBLE
+        maxLines = 1
+    }
+
+    private fun <T : Any> loadCatalogList(
+        entry: LegacyLibrary.CatalogEntry<T>,
+        refreshStatus: TextView,
+        emptyMessage: String,
+        play: ((T) -> Unit)? = null,
+        rows: (T) -> List<MusicItem.Row>
+    ) {
+        val token = pageId
+        var snapshot: T? = null
+        val items = mutableListOf<MusicItem.Row>()
+        val listen = play?.let { action ->
+            playButton("Слушать") { snapshot?.let(action) }.also {
+                it.visibility = View.GONE
+                body.addView(it, margins(bottom = 6))
+            }
+        }
+        val message = messageView("Загрузка…").also(body::addView)
+        val list = showMusicList(items).apply { visibility = View.GONE }
+
+        fun render(data: T) {
+            if (data == snapshot) return
+            val first = list.firstVisiblePosition
+            val top = list.getChildAt(0)?.top?.minus(list.paddingTop)
+            val key = items.getOrNull(first)?.key
+            val updated = rows(data)
+            snapshot = data
+            items.clear()
+            items.addAll(updated)
+            val hasRows = items.isNotEmpty()
+            val visibility = if (hasRows) View.VISIBLE else View.GONE
+            listen?.visibility = visibility
+            list.visibility = visibility
+            message.text = emptyMessage
+            message.visibility = if (hasRows) View.GONE else View.VISIBLE
+            (list.adapter as MusicListAdapter).notifyDataSetChanged()
+            if (hasRows && top != null) {
+                val index = if (key != null && items.getOrNull(first)?.key != key) {
+                    items.indexOfFirst { it.key == key }.takeIf { it >= 0 } ?: first
+                } else first
+                list.setSelectionFromTop(index.coerceAtMost(items.lastIndex), top)
+            }
+        }
+
+        page = scope.launch {
+            try {
+                entry.cached()?.let {
+                    if (pageId != token) return@launch
+                    render(it)
+                    refreshStatus.visibility = View.VISIBLE
+                }
+                val fresh = entry.refresh()
+                if (pageId == token) render(fresh)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (pageId == token && snapshot == null) {
+                    message.text = failure.message ?: "Не удалось загрузить список"
+                }
+            } finally {
+                refreshStatus.visibility = View.INVISIBLE
+            }
+        }
     }
 
     private fun loadMusicList(emptyMessage: String, state: MusicBrowseState, container: LinearLayout = body) {
@@ -962,7 +1033,8 @@ internal class LegacyActivity : Activity() {
             val coverUri: String? = null,
             val highlight: Boolean = false,
             val open: () -> Unit,
-            val menu: (() -> Unit)? = null
+            val menu: (() -> Unit)? = null,
+            val key: String? = null
         ) : MusicItem
     }
 
@@ -1051,7 +1123,7 @@ internal class LegacyActivity : Activity() {
             "В конец очереди" to { player.enqueue(track, immediately = false); showUpcoming() },
             "Добавить в плейлист" to {
                 task {
-                    val choices = catalog.playlists().filterNot { it.isLikedByUser }
+                    val choices = catalog.playlists().latest().filterNot { it.isLikedByUser }
                     if (choices.isEmpty()) toast("Сначала создайте плейлист") else
                         options("Добавить в плейлист", choices.map { it.title ?: "Плейлист" }) { i ->
                             task { catalog.insert(choices[i], track); toast("Трек добавлен") }
@@ -1801,7 +1873,10 @@ internal class LegacyActivity : Activity() {
         pageCoverJobs.clear()
     }
 
-    private fun frame(title: String?, tab: Section? = null, scroll: Boolean = true, headerAction: View? = null) {
+    private fun frame(
+        title: String?, tab: Section? = null, scroll: Boolean = true,
+        headerAction: View? = null, headerStatus: View? = null
+    ): TextView? {
         pageId++
         cancelPageLoads()
         stopVoiceSearch()
@@ -1832,12 +1907,16 @@ internal class LegacyActivity : Activity() {
             iconButton(HiFiGlyph.BACK, "Назад", ::onBackPressed),
             square(38).apply { rightMargin = dp(8) }
         )
-        if (title != null) {
-            header.addView(text(title, 24).apply {
+        val heading = title?.let {
+            text(it, 24).apply {
                 setTypeface(null, Typeface.BOLD)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-            }, LinearLayout.LayoutParams(0, -2, 1f))
+                header.addView(this, LinearLayout.LayoutParams(0, -2, 1f))
+            }
+        }
+        if (headerStatus != null) {
+            header.addView(headerStatus, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
         }
         if (headerAction != null) {
             val params = if (title == null) LinearLayout.LayoutParams(0, -2, 1f)
@@ -1852,6 +1931,7 @@ internal class LegacyActivity : Activity() {
                 addView(body)
             } else body
         content.addView(viewport, LinearLayout.LayoutParams(-1, 0, 1f))
+        return heading
     }
 
     private fun buildShell() {

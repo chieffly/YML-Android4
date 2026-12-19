@@ -49,7 +49,7 @@ internal class LegacyCatalog(
 
     suspend fun album(id: String) = api.getAlbumWithTracks(id).result
 
-    suspend fun liked(): List<TrackDetailsDto> = library.refresh("liked", ListSerializer(TrackDetailsDto.serializer())) {
+    fun liked() = library.catalogEntry("liked", ListSerializer(TrackDetailsDto.serializer())) {
         val rows = favoriteRows(richTracks = true)
         val missing = metadata(rows.filter { it.track == null }.map { it.idString })
         rows.mapNotNull { it.track ?: missing[it.idString.substringBefore(':')] }
@@ -67,27 +67,33 @@ internal class LegacyCatalog(
         rows
     }
 
-    suspend fun playlists(): List<UserPlaylistDto> = library.refresh("playlists", ListSerializer(UserPlaylistDto.serializer())) {
-        val own = api.getUserPlaylists(account.id).result.orEmpty()
-        val liked = attempt { api.getLikedPlaylists(account.id).result }.orEmpty()
-            .mapNotNull { it.playlist?.copy(isLikedByUser = true) }
+    fun playlists() = library.catalogEntry("playlists", ListSerializer(UserPlaylistDto.serializer())) {
+        val own = api.getUserPlaylists(account.id).result ?: throw IOException("Не удалось загрузить плейлисты")
+        val liked = attempt { api.getLikedPlaylists(account.id).result }
+            ?.mapNotNull { it.playlist?.copy(isLikedByUser = true) }
+            ?: cached().orEmpty().filter { it.isLikedByUser }
         own + liked
     }
 
-    suspend fun playlist(playlist: UserPlaylistDto): Pair<UserPlaylistDto, List<TrackDetailsDto>> {
-        val owner = playlist.ownerUidString.ifBlank { account.id }
+    fun playlist(playlist: UserPlaylistDto): LegacyLibrary.CatalogEntry<Pair<UserPlaylistDto, List<TrackDetailsDto>>> {
+        val owner = playlistOwner(playlist)
         val format = PairSerializer(UserPlaylistDto.serializer(), ListSerializer(TrackDetailsDto.serializer()))
-        return library.refresh("playlist:$owner:${playlist.kindString}", format) {
-            val fresh = api.getUserPlaylist(owner, playlist.kindString).result ?: throw IOException("Плейлист недоступен")
+        return library.catalogEntry("playlist:$owner:${playlist.kindString}", format) {
+            val fresh = playlistDetails(playlist)
             val missing = metadata(fresh.tracks.filter { it.track == null }.mapNotNull { it.trackId })
             val tracks = fresh.tracks.mapNotNull { row -> row.track ?: row.trackId?.substringBefore(':')?.let(missing::get) }
             fresh.copy(isLikedByUser = playlist.isLikedByUser) to tracks
         }
     }
 
+    private fun playlistOwner(playlist: UserPlaylistDto) = playlist.ownerUidString.ifBlank { account.id }
+
+    private suspend fun playlistDetails(playlist: UserPlaylistDto): UserPlaylistDto =
+        api.getUserPlaylist(playlistOwner(playlist), playlist.kindString).result ?: throw IOException("Плейлист недоступен")
+
     private suspend fun metadata(ids: List<String>): Map<String, TrackDetailsDto> =
         ids.filter(String::isNotBlank).distinct().chunked(100).flatMap {
-            api.getTracksMetadata(it).result.orEmpty()
+            api.getTracksMetadata(it).result ?: throw IOException("Не удалось загрузить данные треков")
         }.associateBy { it.idString.substringBefore(':') }
 
     suspend fun like(track: TrackDetailsDto, value: Boolean) = library.favoriteUpdates.withLock {
@@ -113,7 +119,7 @@ internal class LegacyCatalog(
 
     suspend fun insert(playlist: UserPlaylistDto, track: TrackDetailsDto) {
         val album = track.albumId ?: throw IOException("Сервис не указал альбом этого трека")
-        val fresh = this.playlist(playlist).first
+        val fresh = playlistDetails(playlist)
         val diff = PlaylistDiff.insert(fresh.tracks.size, track.idString.substringBefore(':'), album)
         api.changePlaylist(account.id, fresh.kindString, diff, fresh.revision)
     }

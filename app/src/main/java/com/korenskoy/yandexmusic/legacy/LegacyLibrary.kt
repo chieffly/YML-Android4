@@ -93,6 +93,7 @@ internal class LegacyLibrary(
     private val json: Json = transport.json
     private val favoriteFile = File(root, "favorite-ids.json")
     private val favoriteFormat = SetSerializer(String.serializer())
+    private val catalogUpdates = mutableMapOf<String, Mutex>()
     private val mutableFavoriteIds = MutableStateFlow<Set<String>?>(null)
     val favoriteIds = mutableFavoriteIds.asStateFlow()
     val favoriteUpdates = Mutex()
@@ -350,10 +351,8 @@ internal class LegacyLibrary(
         mutableFavoriteIds.value?.let { return it }
         val saved = withContext(Dispatchers.IO) {
             read(favoriteFile) { json.decodeFromString(favoriteFormat, it) }
-                ?: read(catalogFile("liked")) {
-                    json.decodeFromString(ListSerializer(TrackDetailsDto.serializer()), it)
-                        .map { track -> track.idString.substringBefore(':') }.toSet()
-                }
+                ?: readCatalog(catalogFile("liked"), ListSerializer(TrackDetailsDto.serializer()))
+                    ?.map { it.idString.substringBefore(':') }?.toSet()
         }.orEmpty()
         mutableFavoriteIds.value = saved
         return saved
@@ -366,20 +365,38 @@ internal class LegacyLibrary(
 
     private fun catalogFile(name: String) = File(root, "catalog/" + digest(name) + ".json")
 
-    suspend fun <T> refresh(name: String, serializer: KSerializer<T>, fetch: suspend () -> T): T {
+    fun <T : Any> catalogEntry(name: String, serializer: KSerializer<T>, fetch: suspend CatalogEntry<T>.() -> T): CatalogEntry<T> {
         val file = catalogFile(name)
-        val fresh = try {
-            fetch()
+        val updates = synchronized(catalogUpdates) { catalogUpdates.getOrPut(name) { Mutex() } }
+        return CatalogEntry(file, serializer, updates, fetch)
+    }
+
+    inner class CatalogEntry<T : Any>(
+        private val file: File,
+        private val serializer: KSerializer<T>,
+        private val updates: Mutex,
+        private val fetch: suspend CatalogEntry<T>.() -> T
+    ) {
+        suspend fun cached(): T? = withContext(Dispatchers.IO) { readCatalog(file, serializer) }
+
+        suspend fun refresh(): T = updates.withLock {
+            val fresh = fetch()
+            withContext(Dispatchers.IO) { runCatching { write(file, json.encodeToString(serializer, fresh)) } }
+            fresh
+        }
+
+        suspend fun latest(): T = try {
+            refresh()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            return withContext(Dispatchers.IO) {
-                read(file) { json.decodeFromString(serializer, it) } ?: throw error
-            }
+            cached() ?: throw error
         }
-        withContext(Dispatchers.IO) { runCatching { write(file, json.encodeToString(serializer, fresh)) } }
-        return fresh
     }
+
+    @Synchronized
+    private fun <T> readCatalog(file: File, serializer: KSerializer<T>): T? =
+        read(file) { json.decodeFromString(serializer, it) }
 
     private inline fun <T> read(file: File, parse: (String) -> T): T? = runCatching {
         parse(AtomicFile(file).readFully().toString(Charsets.UTF_8))
