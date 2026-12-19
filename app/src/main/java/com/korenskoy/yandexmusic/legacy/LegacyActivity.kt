@@ -1860,29 +1860,36 @@ internal class LegacyActivity : Activity() {
             layoutDirection = View.LAYOUT_DIRECTION_LTR
         }
         navigationItems = Section.entries.associateWith(::navigationItem)
+        val navigationPadding = dp(4)
+        val unconstrained = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        val widestNavigationItem = navigationItems.values.maxOf { item ->
+            item.measure(unconstrained, unconstrained)
+            item.measuredWidth
+        }
+        val navigationWidth = maxOf(dp(79), widestNavigationItem + navigationPadding * 2)
         val footer = listOf(Section.SETTINGS, Section.VOLUME)
         val destinations = vertical().apply {
             setPadding(0, dp(4), 0, 0)
             for (target in Section.entries - footer.toSet()) {
-                addView(navigationItems.getValue(target), LinearLayout.LayoutParams(-1, dp(45)))
+                addView(navigationItems.getValue(target), LinearLayout.LayoutParams(-1, -2))
             }
         }
         navigation = vertical().apply {
             background = HiFi.shape(HiFi.Surface, 0f)
-            setPadding(dp(4), 0, dp(4), dp(4))
+            setPadding(navigationPadding, 0, navigationPadding, dp(4))
             addView(ScrollView(context).apply {
                 isVerticalScrollBarEnabled = false
                 addView(destinations)
             }, LinearLayout.LayoutParams(-1, 0, 1f))
             for (target in footer) {
-                addView(navigationItems.getValue(target), LinearLayout.LayoutParams(-1, dp(45)))
+                addView(navigationItems.getValue(target), LinearLayout.LayoutParams(-1, -2))
             }
         }
         content = vertical().apply { isFocusableInTouchMode = true }
         val left = horizontal().apply {
             isBaselineAligned = false
             setBackgroundColor(HiFi.Ground)
-            addView(navigation, LinearLayout.LayoutParams(dp(79), -1))
+            addView(navigation, LinearLayout.LayoutParams(navigationWidth, -1))
             addView(content, LinearLayout.LayoutParams(0, -1, 1f))
         }
         root.addView(left, LinearLayout.LayoutParams(0, -1, 1f))
@@ -1907,6 +1914,8 @@ internal class LegacyActivity : Activity() {
         val selected = intArrayOf(android.R.attr.state_selected)
         val radius = dp(13).toFloat()
         gravity = Gravity.CENTER
+        minimumHeight = dp(45)
+        setPadding(dp(4), 0, dp(4), 0)
         background = StateListDrawable().apply {
             addState(intArrayOf(android.R.attr.state_pressed), HiFi.shape(HiFi.Raised, radius))
             addState(intArrayOf(android.R.attr.state_focused), HiFi.shape(HiFi.Selected, radius, HiFi.Accent))
@@ -1941,7 +1950,6 @@ internal class LegacyActivity : Activity() {
             setTextColor(ColorStateList(arrayOf(selected, intArrayOf()), intArrayOf(HiFi.Accent, HiFi.Secondary)))
             gravity = Gravity.CENTER
             maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
         }, margins(top = 3))
     }
 
