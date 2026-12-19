@@ -1199,13 +1199,13 @@ internal class LegacyActivity : Activity() {
     }
 
     private fun styledSeekBar(
-        bar: SeekBar = SeekBar(this), thumbSize: Int = 13, color: Int = HiFi.Primary, showBuffer: Boolean = false
+        bar: SeekBar = SeekBar(this), thumbSize: Int = 13, thumbColor: Int = HiFi.Accent, showBuffer: Boolean = false
     ) = bar.apply {
         val radius = dp(3).toFloat()
         val layers = buildList {
             add(HiFi.shape(HiFi.Line, radius))
             if (showBuffer) add(ClipDrawable(HiFi.shape(HiFi.BufferedLine, radius), Gravity.LEFT, ClipDrawable.HORIZONTAL))
-            add(ClipDrawable(HiFi.shape(color, radius), Gravity.LEFT, ClipDrawable.HORIZONTAL))
+            add(ClipDrawable(HiFi.shape(HiFi.Accent, radius), Gravity.LEFT, ClipDrawable.HORIZONTAL))
         }
         val track = LayerDrawable(layers.toTypedArray())
         track.setId(0, android.R.id.background)
@@ -1217,14 +1217,15 @@ internal class LegacyActivity : Activity() {
             override fun getIntrinsicHeight() = dp(thumbSize)
         }.apply {
             shape = android.graphics.drawable.GradientDrawable.OVAL
-            setColor(color)
+            setColor(thumbColor)
             setStroke(dp(2), HiFi.Surface)
         }
-        setPadding(dp(7), dp(13), dp(7), dp(13))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) splitTrack = false
     }
 
-    private fun makeSeekBar() = styledSeekBar(showBuffer = true).apply {
+    private fun makeSeekBar() = styledSeekBar(thumbColor = HiFi.Primary, showBuffer = true).apply {
+        // Jelly Bean needs room for the thumb within the padded height to keep the track bounds valid.
+        setPadding(dp(7), dp(9), dp(7), dp(9))
         contentDescription = "Позиция воспроизведения"
         setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onStartTrackingTouch(bar: SeekBar) {
@@ -1665,7 +1666,7 @@ internal class LegacyActivity : Activity() {
         })
         val slider = styledSeekBar(
             SeekBar(ContextThemeWrapper(this, R.style.Theme_Yml_VolumeSlider)),
-            thumbSize = 28, color = HiFi.Accent
+            thumbSize = 28
         ).apply {
             rotation = -90f
             setPadding(dp(16), 0, dp(16), 0)

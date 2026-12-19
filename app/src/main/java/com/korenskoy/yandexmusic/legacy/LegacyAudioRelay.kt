@@ -33,12 +33,14 @@ internal class LegacyAudioRelay(
     private val lock = Any()
     @Volatile private var playerPrefix: ByteArray? = if (stream.codec == "mp3") null else NO_PREFIX
     @Volatile private var knownLength = partial?.length
+    @Volatile private var downloadedThrough = 0L
     private val path = "/" + Base64.encodeToString(
         LegacyEntropy.bytes(16), Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
     ) + "." + stream.codec
     val url: String get() = "http://127.0.0.1:${server.localPort}$path"
     val downloadFailed: Boolean get() = partial?.failed == true
-    val downloadedPercent: Int? get() = partial?.downloadedPercent
+    val downloadedPercent: Int?
+        get() = partial?.downloadedPercent ?: knownLength?.let { (downloadedThrough.coerceAtMost(it) * 100 / it).toInt() }
 
     private data class AudioRequest(
         val clientFrom: Long, val from: Long, val until: Long?, val ranged: Boolean, val head: Boolean
@@ -207,8 +209,8 @@ internal class LegacyAudioRelay(
             val lastByte = if (sendRange && end != null && request.until != null) minOf(end, request.until) else end
             output.audioHeaders(request, lastByte, originLength, sendRange)
             output.writePlayerPrefix(request, lastByte)
-            if (lastByte != null && lastByte != end) copyBytes(source, output, lastByte - from + 1)
-            else source.copyTo(output, 32 * 1024)
+            val limit = if (lastByte != null && lastByte != end) lastByte - from + 1 else Long.MAX_VALUE
+            copyAudio(source, output, from, limit)
         }
         output.flush()
     }
@@ -229,13 +231,19 @@ internal class LegacyAudioRelay(
         return audio
     }
 
-    private fun copyBytes(input: InputStream, output: OutputStream, length: Long) {
+    private fun copyAudio(input: InputStream, output: OutputStream, from: Long, length: Long) {
         val buffer = ByteArray(32 * 1024)
+        var offset = from
         var remaining = length
         while (remaining > 0) {
             val count = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
             if (count < 0) return
             output.write(buffer, 0, count)
+            synchronized(lock) {
+                // A seek can fetch later bytes without filling the gap from the start.
+                if (offset <= downloadedThrough) downloadedThrough = maxOf(downloadedThrough, offset + count)
+            }
+            offset += count
             remaining -= count
         }
     }

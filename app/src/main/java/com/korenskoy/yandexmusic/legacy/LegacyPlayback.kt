@@ -937,8 +937,9 @@ internal class LegacyPlayback(private val app: LegacyApp) : AudioManager.OnAudio
     }
 
     private fun tick() {
-        val slot = current?.takeIf { it.ready } ?: return
+        val slot = current ?: return
         slot.relay?.downloadedPercent?.let(::publishBufferedPercent)
+        if (!slot.ready) return
         val now = SystemClock.elapsedRealtime()
         val bufferingSince = slot.bufferingSince
         if (source == PlaylistSource.VIBE && bufferingSince != null && now - bufferingSince >= WAVE_BUFFER_GRACE_MS &&
