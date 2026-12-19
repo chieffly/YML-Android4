@@ -20,9 +20,8 @@ android {
         applicationId = "YandexMusicLite.OzoBro"
         minSdk = 18
         targetSdk = 36
-        val buildNumber = System.getenv("YML_BUILD_NUMBER")?.toIntOrNull() ?: 0
-        versionCode = 1000 + buildNumber
-        versionName = "2.0.$buildNumber"
+        versionCode = providers.gradleProperty("ymlVersionCode").get().toInt()
+        versionName = providers.gradleProperty("ymlVersionName").get()
         val salt = setting("YANDEX_SALT").orEmpty().trim().removeSurrounding("\"")
         val saltLiteral = salt.replace("\\", "\\\\").replace("\"", "\\\"")
         buildConfigField("String", "YANDEX_SALT", "\"$saltLiteral\"")

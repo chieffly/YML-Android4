@@ -1,7 +1,7 @@
 name: Build APK
 
 # Every push builds an optimized APK and attaches it to the run (Actions → run → Artifacts).
-# A signed build from main also publishes a GitHub Release for manual installation.
+# The first signed build of each version from main also publishes a GitHub Release.
 on:
   push:
     # Description-only changes don't need a new build (or a new release)
@@ -25,7 +25,6 @@ jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      YML_BUILD_NUMBER: ${{ github.run_number }}
       YANDEX_SALT: "XGRlBW9FXlekgbPrRHuSiA"
     steps:
       - uses: actions/checkout@v4
@@ -50,6 +49,7 @@ jobs:
           fi
 
       - name: Build optimized APK
+        id: apk
         env:
           KEYSTORE_FILE: release.keystore
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -59,8 +59,12 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
+          apk_dir=app/build/outputs/apk/release
+          version=$(jq -er '.elements[0].versionName' "$apk_dir/output-metadata.json")
+          apk=$(jq -er '.elements[0].outputFile' "$apk_dir/output-metadata.json")
           mkdir -p out
-          cp app/build/outputs/apk/release/*.apk out/YML-2.0.${{ github.run_number }}.apk
+          cp "$apk_dir/$apk" "out/YML-$version.apk"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Remove signing key
         if: always()
@@ -68,15 +72,28 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: YML-2.0.${{ github.run_number }}
+          name: YML-${{ steps.apk.outputs.version }}-${{ github.run_number }}
           path: out/*.apk
 
-      - name: Publish release (main only)
+      - name: Check release tag (main only)
         if: github.ref == 'refs/heads/main' && steps.key.outputs.signed == 'true'
+        id: release
+        env:
+          VERSION: ${{ steps.apk.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          existing_tag=$(git ls-remote --refs origin "refs/tags/$tag")
+          if [ -z "$existing_tag" ]; then
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish release (main only)
+        if: steps.release.outputs.tag != ''
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.0.${{ github.run_number }}
-          name: YML Авто 2.0.${{ github.run_number }}
+          tag_name: ${{ steps.release.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: YML Авто ${{ steps.apk.outputs.version }}
           files: out/*.apk
           body: ${{ github.event.head_commit.message }}
 

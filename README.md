@@ -30,7 +30,9 @@ bash ./gradlew :app:assembleDebug
 
 Готовый APK находится в `app/build/outputs/apk/debug/app-debug.apk` и рассчитан на Android 4.3 и выше.
 
-GitHub Actions сохраняет release APK как артефакт сборки. Сборка ветки `main` с настроенным ключом подписи также публикует релиз. Для подписи используются секреты `KEYSTORE_BASE64` и `KEYSTORE_PASSWORD`.
+GitHub Actions сохраняет release APK как артефакт сборки. Первая подписанная сборка каждой версии из ветки `main` также публикует релиз. Для подписи используются секреты `KEYSTORE_BASE64` и `KEYSTORE_PASSWORD`.
+
+Версия APK задаётся в `gradle.properties`. При выпуске новой версии увеличивайте `ymlVersionCode`.
 
 Лицензия приведена в файле [LICENSE](LICENSE).
 
